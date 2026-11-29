@@ -83,3 +83,45 @@ jobs:
             apps/windows/src-tauri/target/debug/bundle/msi/*.msi
             apps/windows/src-tauri/target/debug/elocutio-windows.exe
           if-no-files-found: warn
+
+  macos-app:
+    name: macOS app (check refactored shared crate & shell)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/elocutio-desktop -> target
+            apps/macos/src-tauri -> target
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Frontend check
+        run: pnpm --filter @elocutio/macos check
+      - name: Frontend build
+        run: pnpm --filter @elocutio/macos build
+      - name: Rust format
+        run: |
+          cargo fmt --manifest-path crates/elocutio-desktop/Cargo.toml -- --check
+          cargo fmt --manifest-path apps/macos/src-tauri/Cargo.toml -- --check
+      - name: Rust clippy
+        run: |
+          cargo clippy --manifest-path crates/elocutio-desktop/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path apps/macos/src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Rust check
+        run: |
+          cargo check --manifest-path crates/elocutio-desktop/Cargo.toml
+          cargo check --manifest-path apps/macos/src-tauri/Cargo.toml
+      - name: Rust tests
+        run: |
+          cargo test --manifest-path crates/elocutio-desktop/Cargo.toml
+          cargo test --manifest-path apps/macos/src-tauri/Cargo.toml
