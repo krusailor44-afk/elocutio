@@ -313,8 +313,7 @@ fn element_itself_is_sensitive(element: &UIElement) -> bool {
         || element
             .get_property_value(UIProperty::IsPassword)
             .ok()
-            .and_then(|value| bool::try_from(&value).ok())
-            .unwrap_or(false);
+            .is_some_and(|ref value| TryInto::<bool>::try_into(value).unwrap_or(false));
     let win32_pw = element_is_win32_password(element);
     should_refuse_sensitive_input(is_password, win32_pw)
 }
