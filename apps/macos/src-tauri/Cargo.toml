@@ -14,6 +14,9 @@ tauri-build = { version = "2.6.1", features = [] }
 
 [dependencies]
 elocutio-desktop = { path = "../../../crates/elocutio-desktop" }
+elocutio-analysis = { path = "../../../crates/elocutio-analysis" }
+elocutio-core = { path = "../../../crates/elocutio-core" }
+serde_json = "1"
 egui = "0.34.1"
 harper-core = { path = "../../../vendor/harper/harper-core", default-features = false, features = ["concurrent"] }
 tokio = { version = "1.52.1", default-features = false, features = [
@@ -49,6 +52,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSRunningApplication",
     "NSWorkspace",
     "NSPasteboard",
+    "NSPasteboardItem",
     "NSView",
     "NSWindow",
 ] }

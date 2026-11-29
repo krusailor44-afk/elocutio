@@ -427,7 +427,7 @@ impl Config {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn folder_path() -> Option<PathBuf> {
+    pub fn folder_path() -> Option<PathBuf> {
         dirs::config_dir().map(|path| path.join("elocutio"))
     }
 
