@@ -103,15 +103,23 @@ pub(crate) struct IntegrationView {
     pub display_name: String,
 }
 
+/// Returns the primary action shortcut modifiers and user-facing Rewrite Selection hint.
+///
+/// Windows avoids `ALT | SUPER`, which conflicts with Windows Shell and Copilot/OS bindings.
+pub fn platform_action_shortcut_spec(is_macos: bool) -> (Modifiers, &'static str) {
+    if is_macos {
+        (Modifiers::ALT | Modifiers::SUPER, "⌥⌘E")
+    } else {
+        (
+            Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT,
+            "Ctrl+Alt+Shift+E",
+        )
+    }
+}
+
 /// Registers the system-wide Rewrite Selection, Analyze Field, Undo, and card shortcuts.
 fn register_shortcuts(app: &tauri::AppHandle) {
-    #[cfg(target_os = "macos")]
-    let (action_mods, rewrite_hint) = (Modifiers::ALT | Modifiers::SUPER, "⌥⌘E");
-    #[cfg(not(target_os = "macos"))]
-    let (action_mods, rewrite_hint) = (
-        Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT,
-        "Ctrl+Alt+Shift+E",
-    );
+    let (action_mods, rewrite_hint) = platform_action_shortcut_spec(cfg!(target_os = "macos"));
 
     let shortcut = Shortcut::new(Some(action_mods), Code::KeyE);
     let hint = rewrite_hint.to_string();
@@ -473,4 +481,25 @@ fn run_tauri(context: tauri::Context) {
                 api.prevent_exit();
             }
         });
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::platform_action_shortcut_spec;
+    use tauri_plugin_global_shortcut::Modifiers;
+
+    #[test]
+    fn windows_action_shortcut_avoids_super_key() {
+        let (mods, hint) = platform_action_shortcut_spec(false);
+        assert!(!mods.contains(Modifiers::SUPER));
+        assert_eq!(mods, Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT);
+        assert_eq!(hint, "Ctrl+Alt+Shift+E");
+    }
+
+    #[test]
+    fn macos_action_shortcut_uses_alt_super() {
+        let (mods, hint) = platform_action_shortcut_spec(true);
+        assert_eq!(mods, Modifiers::ALT | Modifiers::SUPER);
+        assert_eq!(hint, "⌥⌘E");
+    }
 }
