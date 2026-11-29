@@ -404,8 +404,10 @@ mod tests {
     fn encodes_utf16_clipboard_text_with_nul_terminator() {
         let encoded = encode_utf16_nul_bytes("Hi😀");
         let units: Vec<u16> = encoded
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
             .collect();
         assert_eq!(units, vec![b'H' as u16, b'i' as u16, 0xD83D, 0xDE00, 0]);
         assert_eq!(String::from_utf16_lossy(&units[..units.len() - 1]), "Hi😀");

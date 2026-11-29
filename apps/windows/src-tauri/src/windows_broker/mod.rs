@@ -35,7 +35,8 @@ mod automation_service;
 mod clipboard;
 
 use automation_service::{
-    AutomationService, FieldSnapshotOutcome, SpanSelectOutcome, ValueWriteOutcome,
+    AutomationService, FieldSnapshotOutcome, SpanSelectOutcome, SpanSelectRequest,
+    ValueWriteOutcome,
 };
 
 const MAX_AUTO_LINT_BYTES: usize = 16_000;
@@ -629,15 +630,15 @@ fn apply_span_on_service(
     }
 
     if !applied {
-        match lock_automation(service).select_span(
-            snapshot.window,
-            &snapshot.text,
-            live_start,
-            live_end - live_start,
+        match lock_automation(service).select_span(SpanSelectRequest {
+            window: snapshot.window,
+            expected_live: snapshot.text.clone(),
+            char_start: live_start,
+            char_len: live_end - live_start,
             utf16_start,
             utf16_len,
-            &original,
-        ) {
+            expected_original: original.clone(),
+        }) {
             SpanSelectOutcome::Sensitive => {
                 return Err("Refusing to modify a password or protected text field.".to_string());
             }

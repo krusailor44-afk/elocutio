@@ -86,14 +86,14 @@ struct ValueWriteRequest {
 }
 
 #[derive(Debug)]
-struct SpanSelectRequest {
-    window: isize,
-    expected_live: String,
-    char_start: usize,
-    char_len: usize,
-    utf16_start: usize,
-    utf16_len: usize,
-    expected_original: String,
+pub struct SpanSelectRequest {
+    pub window: isize,
+    pub expected_live: String,
+    pub char_start: usize,
+    pub char_len: usize,
+    pub utf16_start: usize,
+    pub utf16_len: usize,
+    pub expected_original: String,
 }
 
 #[derive(Debug)]
@@ -214,27 +214,9 @@ impl AutomationService {
         }
     }
 
-    /// Programmatically selects a text span in `window` via UIA `TextPattern`, verifying that the
-    /// selected range matches `expected_original`.
-    pub fn select_span(
-        &mut self,
-        window: isize,
-        expected_live: &str,
-        char_start: usize,
-        char_len: usize,
-        utf16_start: usize,
-        utf16_len: usize,
-        expected_original: &str,
-    ) -> SpanSelectOutcome {
-        let request = SpanSelectRequest {
-            window,
-            expected_live: expected_live.to_string(),
-            char_start,
-            char_len,
-            utf16_start,
-            utf16_len,
-            expected_original: expected_original.to_string(),
-        };
+    /// Programmatically selects a text span via UIA `TextPattern`, verifying that the
+    /// selected range matches `request.expected_original`.
+    pub fn select_span(&mut self, request: SpanSelectRequest) -> SpanSelectOutcome {
         match self.run_worker_job(select_span_job, vec![JobArgument::SpanSelect(request)]) {
             Some(JobResult::SpanSelect(outcome)) => outcome,
             _ => SpanSelectOutcome::Unsupported,
