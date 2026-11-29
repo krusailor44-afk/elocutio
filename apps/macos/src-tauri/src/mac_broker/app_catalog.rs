@@ -1,7 +1,7 @@
 use cached::cached;
 use std::{collections::BTreeMap, path::Path, process::Command, sync::Arc};
 
-use crate::os_broker::AppSearchResult;
+use elocutio_desktop::os_broker::AppSearchResult;
 
 const APPLICATION_BUNDLE_CONTENT_TYPE: &str = "com.apple.application-bundle";
 

@@ -1,14 +1,14 @@
 //! This module centralizes all the Rust commands to be made available to the JavaScript
 //! environment. Use [`application_message_handler`] to load them into the Tauri runtime.
 
+use crate::IntegrationView;
 use crate::config::Config;
 use crate::highlighter_service::HighlighterService;
 use crate::openrouter::{
     self, KeyStatus, OpenRouterStatus, ProviderConfig, ProviderKind, RewriteResult,
 };
-use crate::os_broker::{AccessibilityPermissionStatus, AppSearchResult, OsBroker};
+use crate::os_broker::{AccessibilityPermissionStatus, AppSearchResult, DynBroker};
 use crate::usage::{self, UsageSummary};
-use crate::{IntegrationView, PlatformBroker};
 use base64::{Engine as _, engine::general_purpose};
 use elocutio_analysis::{GoldenReport, MergeResult, Suggestion, Tone, ToneSignal};
 use harper_core::{
@@ -1290,7 +1290,7 @@ async fn add_to_dictionary(
 #[tauri::command]
 async fn get_integrations(
     config: State<'_, Arc<Mutex<Config>>>,
-    broker: State<'_, RwLock<PlatformBroker>>,
+    broker: State<'_, RwLock<DynBroker>>,
 ) -> Result<Vec<IntegrationView>, String> {
     let integrations = config.lock().await.integrations.clone();
     let broker = broker
@@ -1403,7 +1403,7 @@ async fn get_application_icon_data_url<R: Runtime>(
     app_handle: tauri::AppHandle<R>,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let broker = app_handle.state::<RwLock<PlatformBroker>>();
+        let broker = app_handle.state::<RwLock<DynBroker>>();
         let icon_png = broker
             .read()
             .map_err(|error| format!("Failed to read platform broker: {error}"))?
@@ -1418,7 +1418,7 @@ async fn get_application_icon_data_url<R: Runtime>(
 
 #[tauri::command]
 fn get_accessibility_permission_status(
-    broker: State<'_, RwLock<PlatformBroker>>,
+    broker: State<'_, RwLock<DynBroker>>,
 ) -> AccessibilityPermissionStatus {
     match broker.read() {
         Ok(broker) => broker.accessibility_permission_status(),
@@ -1431,7 +1431,7 @@ fn get_accessibility_permission_status(
 
 #[tauri::command]
 fn request_accessibility_permission(
-    broker: State<'_, RwLock<PlatformBroker>>,
+    broker: State<'_, RwLock<DynBroker>>,
 ) -> AccessibilityPermissionStatus {
     match broker.read() {
         Ok(broker) => broker.request_accessibility_permission(),
@@ -1830,7 +1830,7 @@ fn run_resolver_quality_check() -> Result<crate::quality::ResolverQuality, Strin
 }
 
 #[tauri::command]
-fn launch_app(bundle_id: String, broker: State<'_, RwLock<PlatformBroker>>) -> Result<(), String> {
+fn launch_app(bundle_id: String, broker: State<'_, RwLock<DynBroker>>) -> Result<(), String> {
     broker
         .read()
         .map_err(|error| format!("Failed to read platform broker: {error}"))?
@@ -1840,7 +1840,7 @@ fn launch_app(bundle_id: String, broker: State<'_, RwLock<PlatformBroker>>) -> R
 #[tauri::command]
 fn search_apps(
     query: String,
-    broker: State<'_, RwLock<PlatformBroker>>,
+    broker: State<'_, RwLock<DynBroker>>,
 ) -> Result<Vec<AppSearchResult>, String> {
     broker
         .read()
@@ -2344,7 +2344,7 @@ fn take_studio_launch_state() -> crate::elo_overlay::StudioLaunchState {
 
 #[tauri::command]
 fn reset_and_request_accessibility(
-    broker: State<'_, RwLock<PlatformBroker>>,
+    broker: State<'_, RwLock<DynBroker>>,
 ) -> AccessibilityPermissionStatus {
     crate::elo_overlay::reset_and_request_accessibility(&broker)
 }

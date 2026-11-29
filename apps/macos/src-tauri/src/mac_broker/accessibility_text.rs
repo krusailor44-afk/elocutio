@@ -23,8 +23,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::llm_cache::{self, CachedAnalysis, CachedSuggestion};
-use crate::rect::{ActionableLint, Rect};
+use elocutio_desktop::llm_cache::{self, CachedAnalysis, CachedSuggestion};
+use elocutio_desktop::os_broker::{FieldSelection, SpanEdit};
+use elocutio_desktop::rect::{ActionableLint, Rect};
 
 use super::LintCallback;
 
@@ -299,19 +300,6 @@ fn estimate_rect_within_frame(
 }
 
 /// Collects lint rectangles while walking supported text elements in an AX tree.
-/// The text the user has selected in the active field.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FieldSelection {
-    /// Char offset of the selection in the field's text.
-    pub char_start: usize,
-    /// Char offset (exclusive) of the selection in the field's text.
-    pub char_end: usize,
-    /// The selected text.
-    pub text: String,
-    /// Screen bounds of the selection, clipped to the visible field.
-    pub rect: Rect,
-}
-
 pub struct RectCollector<'a> {
     rects: RefCell<Vec<ActionableLint>>,
     expected_rect_count: Cell<usize>,
@@ -968,29 +956,12 @@ fn apply_suggestion_to_element(
     );
 }
 
-/// One replacement of a char span in a field, and what to record once it lands.
-pub struct SpanEdit<'a> {
-    /// Char offset in the text the edit was computed against.
-    pub start: usize,
-    /// Char offset (exclusive) in the text the edit was computed against.
-    pub end: usize,
-    /// The text that replaces the span.
-    pub text: String,
-    /// The replacement to teach the voice profile; `None` when the edit is not a plain
-    /// replacement of the span (an insertion after it, a generative rewrite).
-    pub voice_replacement: Option<String>,
-    /// The category recorded with the accepted edit.
-    pub category: String,
-    /// The rule recorded in the suggestion event log.
-    pub rule_name: &'a str,
-}
-
 /// Replaces chars `edit.start..edit.end` of `source_text` in the field, touching nothing else.
 ///
 /// Used for single lint fixes, whole-sentence corrections, and rewrites of a selection. Returns
 /// whether the edit landed; when the field changed so the span can no longer be placed safely,
 /// nothing is written and the overlay is asked to re-read the field.
-pub fn apply_span_edit(element: &AXUIElement, source_text: &str, edit: SpanEdit) -> bool {
+pub fn apply_span_edit(element: &AXUIElement, source_text: &str, edit: SpanEdit<'_>) -> bool {
     let source_chars = source_text.chars().collect::<Vec<_>>();
     let span_start = edit.start.min(source_chars.len());
     let span_end = edit.end.min(source_chars.len()).max(span_start);
@@ -1006,7 +977,7 @@ pub fn apply_span_edit(element: &AXUIElement, source_text: &str, edit: SpanEdit)
     let value_readable = direct_value.is_some();
     let Some(live_text) = direct_value.or_else(|| read_element_text(element)) else {
         eprintln!("Could not read the field before applying the edit; nothing was changed");
-        crate::elo_overlay::request_refresh();
+        elocutio_desktop::elo_overlay::request_refresh();
         return false;
     };
     let live_chars = live_text.chars().collect::<Vec<_>>();
@@ -1015,7 +986,7 @@ pub fn apply_span_edit(element: &AXUIElement, source_text: &str, edit: SpanEdit)
             "The field changed since it was checked and the edit no longer lines up; \
              nothing was changed"
         );
-        crate::elo_overlay::request_refresh();
+        elocutio_desktop::elo_overlay::request_refresh();
         return false;
     };
 
@@ -1088,18 +1059,19 @@ pub fn apply_span_edit(element: &AXUIElement, source_text: &str, edit: SpanEdit)
     let _ = set_selected_utf16_range(element, target_caret, 0);
 
     if pid_error == kAXErrorSuccess
-        && let Err(error) = crate::undo::record(pid, &live_text, &updated)
+        && let Err(error) = elocutio_desktop::undo::record(pid, &live_text, &updated)
     {
         eprintln!("Could not record undo: {error}");
     }
     // Recorded here, once, and only after the edit landed.
     if let Some(replacement) = edit.voice_replacement
-        && let Err(error) = crate::voice::record_accepted(&original, &replacement, &edit.category)
+        && let Err(error) =
+            elocutio_desktop::voice::record_accepted(&original, &replacement, &edit.category)
     {
         eprintln!("Could not record accepted edit: {error}");
     }
-    crate::events::record_suggestion_event(
-        crate::events::EventKind::Accepted,
+    elocutio_desktop::events::record_suggestion_event(
+        elocutio_desktop::events::EventKind::Accepted,
         edit.rule_name,
         original.chars().count(),
         span_paste_text.chars().count(),
@@ -1316,7 +1288,7 @@ fn element_rect_for_text_range(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rect::Rect;
+    use elocutio_desktop::rect::Rect;
 
     #[test]
     fn supported_text_roles_include_text_area_and_text_field() {

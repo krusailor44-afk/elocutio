@@ -1,0 +1,23 @@
+{
+  "name": "@elocutio/desktop-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Shared Svelte UI and brand assets for Elocutio desktop apps",
+  "license": "Apache-2.0",
+  "exports": {
+    "./App.svelte": "./src/App.svelte",
+    "./app.css": "./src/app.css"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-autostart": "^2.5.1",
+    "@tauri-apps/plugin-opener": "^2",
+    "@tauri-apps/plugin-os": "~2.3.2"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^5.0.3",
+    "svelte": "^5.0.0",
+    "typescript": "~5.6.2"
+  }
+}

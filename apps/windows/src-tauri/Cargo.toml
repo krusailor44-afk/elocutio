@@ -1,0 +1,39 @@
+[package]
+name = "elocutio-windows"
+version = "0.1.0"
+description = "Elocutio: a private writing companion for Windows"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/pri-te-sh/elocutio"
+publish = false
+
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2.6.1", features = [] }
+
+[dependencies]
+elocutio-desktop = { path = "../../../crates/elocutio-desktop" }
+cached = "2.0.2"
+egui = "0.34.1"
+harper-core = { path = "../../../vendor/harper/harper-core", default-features = false, features = ["concurrent"] }
+is-macro = "0.3.7"
+tauri = { version = "2.11.1", features = ["custom-protocol", "image-png", "tray-icon"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+uiautomation = { version = "0.25.0", features = ["process"] }
+wintheon = "0.1.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"

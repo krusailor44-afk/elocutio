@@ -7,6 +7,7 @@ const tauriDebug = Boolean(process.env.TAURI_ENV_DEBUG) && process.env.TAURI_ENV
 
 export default defineConfig({
   plugins: [svelte()],
+  publicDir: "../../packages/desktop-ui/public",
   clearScreen: false,
   server: {
     port: 1420,
@@ -19,6 +20,9 @@ export default defineConfig({
           port: 1421,
         }
       : undefined,
+    fs: {
+      allow: ["..", "../..", "../../packages/desktop-ui"],
+    },
     watch: {
       ignored: ["**/src-tauri/**"],
     },

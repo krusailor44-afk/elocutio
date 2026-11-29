@@ -219,7 +219,7 @@
             },
             {
               "type": "text",
-              "path": "apps/macos/src-tauri/src/config/mod.rs",
+              "path": "crates/elocutio-desktop/src/config/mod.rs",
               "contains": "path.join(\"elocutio\")"
             }
           ]
@@ -238,16 +238,16 @@
           "evidence": [
             {
               "type": "path",
-              "path": "apps/macos/src-tauri/src/app_matrix.json"
+              "path": "crates/elocutio-desktop/src/app_matrix.json"
             },
             {
               "type": "text",
-              "path": "apps/macos/src-tauri/src/app_matrix.json",
+              "path": "crates/elocutio-desktop/src/app_matrix.json",
               "contains": "\"com.apple.mail\""
             },
             {
               "type": "text",
-              "path": "apps/macos/src-tauri/src/app_matrix.json",
+              "path": "crates/elocutio-desktop/src/app_matrix.json",
               "contains": "\"com.google.Chrome\""
             },
             {
@@ -275,7 +275,7 @@
             },
             {
               "type": "path",
-              "path": "apps/macos/src-tauri/src/openrouter.rs"
+              "path": "crates/elocutio-desktop/src/openrouter.rs"
             }
           ]
         },
@@ -294,7 +294,7 @@
           "evidence": [
             {
               "type": "text",
-              "path": "apps/macos/src-tauri/src/rewrite.rs",
+              "path": "crates/elocutio-desktop/src/rewrite.rs",
               "contains": "MAX_SELECTION_CHARS"
             },
             {
@@ -511,12 +511,12 @@
           "evidence": [
             {
               "type": "text",
-              "path": "apps/macos/src/App.svelte",
+              "path": "packages/desktop-ui/src/App.svelte",
               "contains": "Welcome to Elocutio"
             },
             {
               "type": "text",
-              "path": "apps/macos/src-tauri/src/commands.rs",
+              "path": "crates/elocutio-desktop/src/commands.rs",
               "contains": "set_onboarding_completed"
             }
           ]
@@ -541,12 +541,12 @@
           "evidence": [
             {
               "type": "text",
-              "path": "apps/macos/src-tauri/src/openrouter.rs",
+              "path": "crates/elocutio-desktop/src/openrouter.rs",
               "contains": "keychain_service"
             },
             {
               "type": "text",
-              "path": "apps/macos/src-tauri/src/usage.rs",
+              "path": "crates/elocutio-desktop/src/usage.rs",
               "contains": "usage.jsonl"
             }
           ]
@@ -560,7 +560,7 @@
           "evidence": [
             {
               "type": "text",
-              "path": "apps/macos/src-tauri/src/events.rs",
+              "path": "crates/elocutio-desktop/src/events.rs",
               "contains": "pub fn record_event"
             }
           ],
@@ -608,12 +608,12 @@
           "evidence": [
             {
               "type": "text",
-              "path": "apps/macos/src-tauri/src/gate.rs",
+              "path": "crates/elocutio-desktop/src/gate.rs",
               "contains": "pub fn run_m1_gate"
             },
             {
               "type": "text",
-              "path": "apps/macos/src-tauri/src/gate.rs",
+              "path": "crates/elocutio-desktop/src/gate.rs",
               "contains": "CheckState::NeedsHuman"
             }
           ]
@@ -678,7 +678,7 @@
             },
             {
               "type": "text",
-              "path": "apps/macos/src-tauri/src/widget_anchor.rs",
+              "path": "crates/elocutio-desktop/src/widget_anchor.rs",
               "contains": "pub fn position"
             },
             {
@@ -702,7 +702,7 @@
           "evidence": [
             {
               "type": "text",
-              "path": "apps/macos/src-tauri/src/auto_analyze.rs",
+              "path": "crates/elocutio-desktop/src/auto_analyze.rs",
               "contains": "STABLE_DELAY"
             }
           ],
@@ -741,12 +741,12 @@
             },
             {
               "type": "text",
-              "path": "apps/macos/src-tauri/src/rewrite.rs",
+              "path": "crates/elocutio-desktop/src/rewrite.rs",
               "contains": "pub async fn preview_selection"
             },
             {
               "type": "text",
-              "path": "apps/macos/src-tauri/src/rewrite.rs",
+              "path": "crates/elocutio-desktop/src/rewrite.rs",
               "contains": "pub async fn apply_pending"
             }
           ]
@@ -760,7 +760,7 @@
           "evidence": [
             {
               "type": "text",
-              "path": "apps/macos/src-tauri/src/llm_cache.rs",
+              "path": "crates/elocutio-desktop/src/llm_cache.rs",
               "contains": "text_hash"
             }
           ],
@@ -797,12 +797,12 @@
           "evidence": [
             {
               "type": "text",
-              "path": "apps/macos/src-tauri/src/matrix.rs",
+              "path": "crates/elocutio-desktop/src/matrix.rs",
               "contains": "pub const TIER_A_APPS"
             },
             {
               "type": "text",
-              "path": "apps/macos/src-tauri/src/matrix.rs",
+              "path": "crates/elocutio-desktop/src/matrix.rs",
               "contains": "pub fn record"
             }
           ]
@@ -826,7 +826,7 @@
             },
             {
               "type": "text",
-              "path": "apps/macos/src-tauri/src/voice.rs",
+              "path": "crates/elocutio-desktop/src/voice.rs",
               "contains": "record_accepted"
             }
           ]
@@ -850,7 +850,7 @@
             },
             {
               "type": "text",
-              "path": "apps/macos/src-tauri/src/rewrite.rs",
+              "path": "crates/elocutio-desktop/src/rewrite.rs",
               "contains": "crate::voice::guidance()"
             }
           ]

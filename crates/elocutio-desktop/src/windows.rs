@@ -40,7 +40,10 @@ fn restore_dock_icon() {
         error!("Dock icon restoration must run on the main thread");
         return;
     };
-    let data = NSData::with_bytes(include_bytes!("../icons/icon.icns"));
+    let Some(icon_bytes) = crate::dock_icon_icns() else {
+        return;
+    };
+    let data = NSData::with_bytes(icon_bytes);
     let Some(image) = NSImage::initWithData(mtm.alloc(), &data) else {
         error!("Could not decode the bundled Dock icon");
         return;

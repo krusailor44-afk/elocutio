@@ -24,7 +24,7 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindo
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::config::Config;
-use crate::os_broker::{AccessibilityPermissionStatus, OsBroker};
+use crate::os_broker::{AccessibilityPermissionStatus, DynBroker, SpanEdit};
 use crate::rect::{ActionableLint, Rect};
 
 /// Logical screen-space rectangle serialized to the frontend.
@@ -297,13 +297,10 @@ pub fn ensure_loop_alive() -> Result<(), String> {
     spawn_overlay_loop()
 }
 
-/// Stops the polling loop and hands the target app back the accessibility settings Elocutio
-/// changed. Called when the app quits.
+/// Stops the polling loop. Called when the app quits.
 pub fn shutdown() {
     LOOP_GENERATION.fetch_add(1, Ordering::SeqCst);
     LOOP_HEARTBEAT_MS.store(0, Ordering::Relaxed);
-    #[cfg(target_os = "macos")]
-    crate::mac_broker::release_accessibility_activation_on_exit();
 }
 
 /// Whether the main `Elocutio — Writing Studio & Settings` window (`label = "settings"`) is currently focused.
@@ -1581,7 +1578,7 @@ type ActiveLints = Vec<(String, ActionableLint, Vec<Suggestion>)>;
 /// Runs one command from the frontend. Returns whether the field should be re-read right away.
 fn handle_command(
     command: OverlayCommand,
-    broker: &mut crate::PlatformBroker,
+    broker: &mut DynBroker,
     active_lints: &mut ActiveLints,
     config: &Arc<AsyncMutex<Config>>,
 ) -> bool {
@@ -1599,10 +1596,7 @@ fn handle_command(
                 .cloned()
                 .or_else(|| suggestions.first().cloned())
             {
-                // The macOS broker records the accepted edit itself, once, after the edit has
-                // actually landed in the field.
-                #[cfg(not(target_os = "macos"))]
-                {
+                if !broker.records_accepted_edit_on_apply() {
                     let chars: Vec<char> = actionable.source_text.chars().collect();
                     let original = actionable.lint.get_str(&chars);
                     let replacement = suggestion_replacement(&original, &suggestion);
@@ -1620,15 +1614,8 @@ fn handle_command(
         }
         OverlayCommand::DismissAlert { alert_id } => dismiss_alert(&alert_id, active_lints, config),
         OverlayCommand::ReplaceFieldText { new_text } => {
-            #[cfg(target_os = "macos")]
-            {
-                if let Err(error) = broker.replace_target_text(&new_text) {
-                    eprintln!("Could not replace the field text: {error}");
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = &broker;
+            if let Err(error) = broker.replace_target_text(&new_text) {
+                eprintln!("Could not replace the field text: {error}");
             }
             let mut guard = lock_state();
             guard.snapshot.source_text = new_text;
@@ -1651,23 +1638,16 @@ fn handle_command(
             let Some(fix) = fix else {
                 return false;
             };
-            #[cfg(target_os = "macos")]
-            {
-                let edit = crate::mac_broker::SpanEdit {
-                    start: fix.char_start,
-                    end: fix.char_end,
-                    text: fix.corrected.clone(),
-                    voice_replacement: Some(fix.corrected.clone()),
-                    category: "SentenceCorrection".to_string(),
-                    rule_name: "SentenceCorrection",
-                };
-                if let Err(error) = broker.replace_target_span(&source_text, edit) {
-                    eprintln!("Could not apply the sentence correction: {error}");
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = (&broker, &source_text);
+            let edit = SpanEdit {
+                start: fix.char_start,
+                end: fix.char_end,
+                text: fix.corrected.clone(),
+                voice_replacement: Some(fix.corrected.clone()),
+                category: "SentenceCorrection".to_string(),
+                rule_name: "SentenceCorrection",
+            };
+            if let Err(error) = broker.replace_target_span(&source_text, edit) {
+                eprintln!("Could not apply the sentence correction: {error}");
             }
             active_lints.retain(|(id, _, _)| !fix.alert_ids.contains(id));
             let _ = crate::voice::refresh_feedback();
@@ -1717,24 +1697,17 @@ fn handle_command(
                 eprintln!("The selection changed before the rewrite could be applied");
                 return true;
             };
-            #[cfg(target_os = "macos")]
-            {
-                let edit = crate::mac_broker::SpanEdit {
-                    start,
-                    end,
-                    text: new_text,
-                    // A generative rewrite is not a correction to learn word choices from.
-                    voice_replacement: None,
-                    category: "SelectionRewrite".to_string(),
-                    rule_name: "SelectionRewrite",
-                };
-                if let Err(error) = broker.replace_target_span(&source_text, edit) {
-                    eprintln!("Could not apply the selection rewrite: {error}");
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = (&broker, start, end, new_text);
+            let edit = SpanEdit {
+                start,
+                end,
+                text: new_text,
+                // A generative rewrite is not a correction to learn word choices from.
+                voice_replacement: None,
+                category: "SelectionRewrite".to_string(),
+                rule_name: "SelectionRewrite",
+            };
+            if let Err(error) = broker.replace_target_span(&source_text, edit) {
+                eprintln!("Could not apply the selection rewrite: {error}");
             }
             true
         }
@@ -1809,13 +1782,9 @@ fn global_cursor_position() -> Option<egui::Pos2> {
         let location = CGEvent::new(source).ok()?.location();
         Some(egui::pos2(location.x as f32, location.y as f32))
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     {
-        crate::windows_broker::cursor_position_now()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        None
+        crate::hook_cursor_position()
     }
 }
 
@@ -1918,7 +1887,7 @@ fn run_overlay_loop(
     command_rx: &Receiver<OverlayCommand>,
     generation: u64,
 ) {
-    let mut broker = crate::platform_broker(integration_policy(config.clone()));
+    let mut broker = crate::create_broker(Box::new(integration_policy(config.clone())));
 
     let mut active_lints: ActiveLints = Vec::new();
     let mut next_poll = Instant::now();
@@ -2059,14 +2028,9 @@ fn run_overlay_loop(
         } else if let Some(cached_name) = display_name_cache.get(&bundle_id) {
             cached_name.clone()
         } else {
-            // On macOS the running process names itself; the broker's general lookup asks
-            // Spotlight, which is far too slow for this thread.
-            #[cfg(target_os = "macos")]
             let name = broker
                 .focused_app_display_name()
-                .unwrap_or_else(|| bundle_id.clone());
-            #[cfg(not(target_os = "macos"))]
-            let name = broker.integration_display_name(&bundle_id);
+                .unwrap_or_else(|| broker.integration_display_name(&bundle_id));
             display_name_cache.insert(bundle_id.clone(), name.clone());
             name
         };
@@ -2167,25 +2131,17 @@ fn run_overlay_loop(
             }
         }
 
-        #[cfg(target_os = "macos")]
-        if source_text.is_empty()
-            && has_active_field
-            && let Some(text) = broker.active_field_text()
-        {
-            source_text = text;
-        }
-        #[cfg(not(target_os = "macos"))]
-        if source_text.is_empty()
-            && has_active_field
-            && let Ok(Some(ft)) = broker.focused_text()
-        {
-            source_text = ft.text;
+        if source_text.is_empty() && has_active_field {
+            if let Some(text) = broker.active_field_text() {
+                source_text = text;
+            } else if let Ok(Some(ft)) = broker.focused_text() {
+                source_text = ft.text;
+            }
         }
 
         let sentence_fixes = build_sentence_fixes(&source_text, &mut alerts);
 
         // The selection is only meaningful against the text it was read with.
-        #[cfg(target_os = "macos")]
         let selection = broker
             .active_selection()
             .filter(|_| has_active_field)
@@ -2195,8 +2151,6 @@ fn run_overlay_loop(
                 text: selection.text,
                 rect: EloRect::from_rect(selection.rect, mon_x, mon_y),
             });
-        #[cfg(not(target_os = "macos"))]
-        let selection: Option<EloSelection> = None;
 
         let word_count = source_text.split_whitespace().count();
         let score = calculate_writing_score(word_count, &alerts);
@@ -2204,19 +2158,13 @@ fn run_overlay_loop(
         active_lints = new_active_lints;
 
         let field_rect = raw_field_rect.map(|r| EloRect::from_rect(r, mon_x, mon_y));
-        #[cfg(target_os = "macos")]
         let occluders: Vec<EloRect> = broker
             .occluding_rects()
             .iter()
             .map(|r| EloRect::from_rect(*r, mon_x, mon_y))
             .collect();
-        #[cfg(not(target_os = "macos"))]
-        let occluders: Vec<EloRect> = Vec::new();
 
-        #[cfg(target_os = "macos")]
         let target_pid = broker.focused_pid().unwrap_or(0);
-        #[cfg(not(target_os = "macos"))]
-        let target_pid = 0;
 
         let snapshot = {
             let mut guard = lock_state();
@@ -2307,7 +2255,7 @@ fn run_overlay_loop(
 /// Resets stale macOS TCC Accessibility entry for `app.elocutio.desktop` when untrusted
 /// and triggers the system Accessibility prompt + opens System Settings -> Accessibility.
 pub fn reset_and_request_accessibility(
-    broker: &std::sync::RwLock<crate::PlatformBroker>,
+    broker: &std::sync::RwLock<DynBroker>,
 ) -> AccessibilityPermissionStatus {
     let current = broker
         .read()

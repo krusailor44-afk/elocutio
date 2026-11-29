@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::config::Config;
-use crate::os_broker::OsBroker;
-use crate::{PlatformBroker, main_thread};
+use crate::main_thread;
+use crate::os_broker::DynBroker;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UndoRecord {
@@ -72,7 +72,7 @@ pub async fn undo_last_edit<R: Runtime>(app: &AppHandle<R>) -> Result<String, St
     let record = take()?.ok_or_else(|| "There is no Elocutio edit to undo.".to_string())?;
 
     let focused = main_thread::run_async(app, |app| {
-        let state = app.state::<RwLock<PlatformBroker>>();
+        let state = app.state::<RwLock<DynBroker>>();
         let mut broker = state
             .write()
             .map_err(|error| format!("Could not lock the platform broker: {error}"))?;
@@ -92,7 +92,7 @@ pub async fn undo_last_edit<R: Runtime>(app: &AppHandle<R>) -> Result<String, St
     let restored = main_thread::run_async(app, {
         let before = before.clone();
         move |app| {
-            let state = app.state::<RwLock<PlatformBroker>>();
+            let state = app.state::<RwLock<DynBroker>>();
             let mut broker = state
                 .write()
                 .map_err(|error| format!("Could not lock the platform broker: {error}"))?;

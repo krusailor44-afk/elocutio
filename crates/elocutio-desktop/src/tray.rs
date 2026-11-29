@@ -126,7 +126,7 @@ pub fn set_up_tray_menu(app: &AppHandle) -> tauri::Result<()> {
 }
 
 pub fn menu_bar_icon(is_running: bool) -> tauri::Result<Image<'static>> {
-    let icon = Image::from_bytes(include_bytes!("../icons/menu-bar-icon.png"))?;
+    let icon = Image::from_bytes(include_bytes!("../assets/menu-bar-icon.png"))?;
     let width = icon.width();
     let height = icon.height();
     let mut rgba = icon.rgba().to_vec();

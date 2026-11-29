@@ -8,9 +8,6 @@ mod focused_target;
 mod focused_window_pid;
 mod window_stability;
 
-pub use accessibility_text::{FieldSelection, SpanEdit};
-
-use accessibility::TreeWalker;
 use accessibility::attribute::AXUIElementAttributes;
 use accessibility::ui_element::AXUIElement;
 use accessibility_sys::{
@@ -24,6 +21,12 @@ use core_foundation::dictionary::CFDictionary;
 use core_foundation::string::CFString;
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+use elocutio_desktop::llm_cache::CachedAnalysis;
+use elocutio_desktop::os_broker::{
+    AccessibilityPermissionStatus, AppSearchResult, FieldSelection, FocusedText, OsBroker,
+    SpanEdit, verify_paste_result,
+};
+use elocutio_desktop::rect::ActionableLint;
 use harper_core::linting::Lint;
 use objc2_app_kit::NSRunningApplication;
 use send_wrapper::SendWrapper;
@@ -36,9 +39,7 @@ use std::{
     time::Instant,
 };
 
-use crate::llm_cache::CachedAnalysis;
-use crate::os_broker::{AccessibilityPermissionStatus, AppSearchResult, FocusedText, OsBroker};
-use crate::rect::ActionableLint;
+use accessibility::TreeWalker;
 
 use self::accessibility_activation::{
     ACCESSIBILITY_ACTIVATION_RETRY_INTERVAL, AccessibilityActivationState,
@@ -122,13 +123,13 @@ pub struct MacBroker {
     /// Whether a supported editable text field was found on the last poll.
     has_active_field: bool,
     /// Screen-space bounding rectangle of the active text field (or its window).
-    active_field_rect: Option<crate::rect::Rect>,
+    active_field_rect: Option<elocutio_desktop::rect::Rect>,
     /// Text of the active text field captured during the last `get_boxes` pass.
     active_field_text: Option<String>,
     /// The non-empty selection in the active field during the last `get_boxes` pass.
     active_selection: Option<FieldSelection>,
     /// Screen-space rectangles of any windows sitting in front of the target window.
-    occluding_rects: Vec<crate::rect::Rect>,
+    occluding_rects: Vec<elocutio_desktop::rect::Rect>,
     /// The LLM suggestion cache as last parsed, keyed by the file's modification time and length,
     /// so the file is only re-read and re-parsed when it changes rather than on every poll.
     llm_cache_memo: Option<(LlmCacheFileKey, Option<CachedAnalysis>)>,
@@ -164,11 +165,8 @@ impl MacBroker {
     }
 
     /// The user-facing name of the currently remembered target app, from the running process.
-    ///
-    /// This is a cheap in-process lookup, unlike [`OsBroker::integration_display_name`], which
-    /// asks Spotlight and must not run on the overlay's polling thread.
-    pub fn focused_app_display_name(&self) -> Option<String> {
-        let pid = self.focused_pid()?;
+    fn focused_app_display_name_inner(&self) -> Option<String> {
+        let pid = self.focused_pid_inner()?;
         let name = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?
             .localizedName()?
             .to_string();
@@ -177,7 +175,7 @@ impl MacBroker {
 
     /// The LLM suggestion cache, re-parsed only when the file has changed since the last poll.
     fn cached_llm_analysis(&mut self) -> Option<CachedAnalysis> {
-        let path = crate::llm_cache::cache_path().ok()?;
+        let path = elocutio_desktop::llm_cache::cache_path().ok()?;
         let key = match std::fs::metadata(&path) {
             Ok(metadata) => Some((metadata.modified().ok(), metadata.len())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -194,12 +192,15 @@ impl MacBroker {
             return memo
                 .as_ref()
                 .filter(|cached| {
-                    crate::llm_cache::is_fresh(cached, crate::llm_cache::now_seconds())
+                    elocutio_desktop::llm_cache::is_fresh(
+                        cached,
+                        elocutio_desktop::llm_cache::now_seconds(),
+                    )
                 })
                 .cloned();
         }
 
-        let cached = match crate::llm_cache::read() {
+        let cached = match elocutio_desktop::llm_cache::read() {
             Ok(cached) => cached,
             Err(error) => {
                 eprintln!("LLM cache read failed: {error}");
@@ -210,32 +211,17 @@ impl MacBroker {
         cached
     }
 
-    /// Windows sitting in front of the active target window on screen.
-    pub fn occluding_rects(&self) -> &[crate::rect::Rect] {
-        &self.occluding_rects
-    }
-
-    /// Process ID of the currently remembered target application.
-    pub fn focused_pid(&self) -> Option<i32> {
+    fn focused_pid_inner(&self) -> Option<i32> {
         self.last_focused.as_deref().map(|target| target.pid)
-    }
-
-    /// Text of the active text field from the most recent `get_boxes` pass.
-    pub fn active_field_text(&self) -> Option<String> {
-        self.active_field_text.clone()
-    }
-
-    /// The selection in the active field from the most recent `get_boxes` pass.
-    pub fn active_selection(&self) -> Option<FieldSelection> {
-        self.active_selection.clone()
     }
 
     /// Replaces chars `edit.start..edit.end` of `source_text` in the remembered target field,
     /// leaving the rest of the field untouched.
-    ///
-    /// The span is relocated against the field's live text first, so an edit computed before the
-    /// user typed elsewhere still lands on the right characters, or is refused.
-    pub fn replace_target_span(&mut self, source_text: &str, edit: SpanEdit) -> Result<(), String> {
+    pub fn replace_target_span(
+        &mut self,
+        source_text: &str,
+        edit: SpanEdit<'_>,
+    ) -> Result<(), String> {
         let element = if let Some(target) = self.last_focused.as_deref()
             && let Some(ref el) = target.element
             && is_supported_text_element(el)
@@ -278,7 +264,7 @@ impl MacBroker {
                 let after = accessibility_text::read_element_text(&element).unwrap_or_default();
                 if after == new_text || (!before.is_empty() && after != before) {
                     if pid > 0 && !before.is_empty() {
-                        let _ = crate::undo::record(pid, &before, new_text);
+                        let _ = elocutio_desktop::undo::record(pid, &before, new_text);
                     }
                     return Ok(true);
                 }
@@ -311,7 +297,7 @@ impl MacBroker {
         crate::pasteboard::restore(snapshot);
 
         if pasted && pid > 0 && !before.is_empty() {
-            let _ = crate::undo::record(pid, &before, new_text);
+            let _ = elocutio_desktop::undo::record(pid, &before, new_text);
         }
         Ok(pasted)
     }
@@ -628,7 +614,7 @@ impl OsBroker for MacBroker {
             Err(_) => {
                 // The Studio window having focus is the usual reason; that is our own window,
                 // not a different target app.
-                let own_window_focused = crate::elo_overlay::is_studio_window_focused();
+                let own_window_focused = elocutio_desktop::elo_overlay::is_studio_window_focused();
                 self.clear_target_state(own_window_focused);
                 return None;
             }
@@ -803,8 +789,40 @@ impl OsBroker for MacBroker {
         self.has_active_field
     }
 
-    fn active_field_rect(&self) -> Option<crate::rect::Rect> {
+    fn active_field_rect(&self) -> Option<elocutio_desktop::rect::Rect> {
         self.active_field_rect
+    }
+
+    fn focused_app_display_name(&self) -> Option<String> {
+        self.focused_app_display_name_inner()
+    }
+
+    fn active_field_text(&self) -> Option<String> {
+        self.active_field_text.clone()
+    }
+
+    fn active_selection(&self) -> Option<FieldSelection> {
+        self.active_selection.clone()
+    }
+
+    fn occluding_rects(&self) -> &[elocutio_desktop::rect::Rect] {
+        &self.occluding_rects
+    }
+
+    fn focused_pid(&self) -> Option<i32> {
+        self.focused_pid_inner()
+    }
+
+    fn records_accepted_edit_on_apply(&self) -> bool {
+        true
+    }
+
+    fn replace_target_span(&mut self, source_text: &str, edit: SpanEdit<'_>) -> Result<(), String> {
+        MacBroker::replace_target_span(self, source_text, edit)
+    }
+
+    fn replace_target_text(&mut self, new_text: &str) -> Result<bool, String> {
+        MacBroker::replace_target_text(self, new_text)
     }
 
     fn focused_bundle_id(&mut self) -> Result<Option<String>, String> {
@@ -1031,9 +1049,9 @@ fn instant_after(now: Instant, duration: Duration) -> Instant {
 /// Shrinks `field` against any occluding windows in front of it so that neither underlines
 /// nor the `"elo"` widget bleed onto overlapping windows.
 fn clip_field_against_occluders(
-    mut field: crate::rect::Rect,
-    occluders: &[crate::rect::Rect],
-) -> Option<crate::rect::Rect> {
+    mut field: elocutio_desktop::rect::Rect,
+    occluders: &[elocutio_desktop::rect::Rect],
+) -> Option<elocutio_desktop::rect::Rect> {
     for occ in occluders {
         let Some(inter) = field.intersection(*occ) else {
             continue;
@@ -1072,228 +1090,4 @@ fn clip_field_against_occluders(
     }
 
     (field.width >= 64.0 && field.height >= 18.0).then_some(field)
-}
-
-/// Proves that a synthetic paste replaced exactly the selected span.
-///
-/// The check is structural, not a substring test: the field value before the
-/// paste must contain the selected text, and the value after the paste must
-/// equal the value before with that one occurrence of the selection replaced.
-/// A paste that duplicated text, landed in the wrong place, or left residue
-/// behind fails this check, which is what a read-back verification should do.
-///
-/// A paste replaces exactly one span, so the expectation replaces exactly one:
-/// the span at the selected range the field reported before the paste
-/// (`selected_range`, in UTF-16 units). Without a usable range the selection
-/// must occur exactly once in the field; an ambiguous selection cannot be
-/// verified.
-fn verify_paste_result(
-    before: &str,
-    selected: &str,
-    selected_range: Option<(isize, isize)>,
-    replacement: &str,
-    after: &str,
-) -> bool {
-    if selected.is_empty() {
-        return false;
-    }
-
-    let Some((start, end)) = selection_byte_range(before, selected, selected_range) else {
-        return false;
-    };
-
-    let mut expected = String::with_capacity(before.len() - (end - start) + replacement.len());
-    expected.push_str(&before[..start]);
-    expected.push_str(replacement);
-    expected.push_str(&before[end..]);
-    expected == after
-}
-
-/// Byte range of the selection in `before`: the reported UTF-16 range when it
-/// really holds the selected text, otherwise the selection's only occurrence.
-fn selection_byte_range(
-    before: &str,
-    selected: &str,
-    selected_range: Option<(isize, isize)>,
-) -> Option<(usize, usize)> {
-    if let Some((location, length)) = selected_range
-        && let (Ok(location), Ok(length)) = (usize::try_from(location), usize::try_from(length))
-        && let Some(start) = utf16_to_byte_offset(before, location)
-        && let Some(end) = utf16_to_byte_offset(before, location + length)
-        && before.get(start..end) == Some(selected)
-    {
-        return Some((start, end));
-    }
-
-    let mut occurrences = before.match_indices(selected);
-    let (start, _) = occurrences.next()?;
-    if occurrences.next().is_some() {
-        return None;
-    }
-    Some((start, start + selected.len()))
-}
-
-/// Converts a UTF-16 offset (what Accessibility ranges use) into a byte offset
-/// in `text`. Returns `None` past the end or inside a surrogate pair.
-fn utf16_to_byte_offset(text: &str, utf16_offset: usize) -> Option<usize> {
-    let mut units = 0usize;
-    for (byte, ch) in text.char_indices() {
-        if units == utf16_offset {
-            return Some(byte);
-        }
-        units += ch.len_utf16();
-        if units > utf16_offset {
-            return None;
-        }
-    }
-    (units == utf16_offset).then_some(text.len())
-}
-
-#[cfg(test)]
-mod paste_verification_tests {
-    use super::{utf16_to_byte_offset, verify_paste_result};
-
-    #[test]
-    fn accepts_a_clean_replacement() {
-        assert!(verify_paste_result(
-            "hello tehre world",
-            "tehre",
-            Some((6, 5)),
-            "there",
-            "hello there world"
-        ));
-        // Without a range, a unique selection is still verifiable.
-        assert!(verify_paste_result(
-            "hello tehre world",
-            "tehre",
-            None,
-            "there",
-            "hello there world"
-        ));
-    }
-
-    #[test]
-    fn rejects_leftover_text_after_the_replacement() {
-        // The old check used `contains`, so this passed even though the paste
-        // left the original text behind.
-        assert!(!verify_paste_result(
-            "hello tehre world",
-            "tehre",
-            Some((6, 5)),
-            "there",
-            "hello there tehre world"
-        ));
-    }
-
-    #[test]
-    fn rejects_a_paste_into_the_wrong_place() {
-        assert!(!verify_paste_result(
-            "hello tehre world",
-            "tehre",
-            Some((6, 5)),
-            "there",
-            "there hello tehre world"
-        ));
-    }
-
-    #[test]
-    fn rejects_an_unchanged_field() {
-        assert!(!verify_paste_result(
-            "hello tehre world",
-            "tehre",
-            Some((6, 5)),
-            "there",
-            "hello tehre world"
-        ));
-    }
-
-    #[test]
-    fn rejects_a_selection_that_was_not_in_the_field() {
-        assert!(!verify_paste_result(
-            "hello world",
-            "tehre",
-            None,
-            "there",
-            "hello there world"
-        ));
-    }
-
-    #[test]
-    fn rejects_an_empty_selection() {
-        assert!(!verify_paste_result(
-            "hello world",
-            "",
-            Some((0, 0)),
-            "there",
-            "hello world"
-        ));
-    }
-
-    #[test]
-    fn replaces_only_the_selected_occurrence() {
-        // A paste replaces one span. The second "tehre" was selected.
-        assert!(verify_paste_result(
-            "tehre and tehre",
-            "tehre",
-            Some((10, 5)),
-            "there",
-            "tehre and there"
-        ));
-        // Replacing every occurrence is not what a single paste does.
-        assert!(!verify_paste_result(
-            "tehre and tehre",
-            "tehre",
-            Some((10, 5)),
-            "there",
-            "there and there"
-        ));
-    }
-
-    #[test]
-    fn an_ambiguous_selection_without_a_range_is_unverifiable() {
-        assert!(!verify_paste_result(
-            "tehre and tehre",
-            "tehre",
-            None,
-            "there",
-            "tehre and there"
-        ));
-    }
-
-    #[test]
-    fn a_stale_range_falls_back_to_the_unique_occurrence() {
-        assert!(verify_paste_result(
-            "hello tehre world",
-            "tehre",
-            Some((0, 5)),
-            "there",
-            "hello there world"
-        ));
-    }
-
-    #[test]
-    fn ranges_are_utf16() {
-        // The emoji is two UTF-16 units and four bytes.
-        let before = "😀 tehre";
-        assert_eq!(utf16_to_byte_offset(before, 3), Some(5));
-        assert_eq!(utf16_to_byte_offset(before, 1), None);
-        assert!(verify_paste_result(
-            before,
-            "tehre",
-            Some((3, 5)),
-            "there",
-            "😀 there"
-        ));
-    }
-
-    #[test]
-    fn handles_an_empty_replacement() {
-        assert!(verify_paste_result(
-            "hello tehre world",
-            "tehre",
-            Some((6, 5)),
-            "",
-            "hello  world"
-        ));
-    }
 }
