@@ -12,7 +12,6 @@
 //! - `ai_token_usage`: Token and spend ledger per AI request
 
 use crate::config::Config;
-use base64::{Engine as _, engine::general_purpose};
 use harper_core::spell::Dictionary;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -1063,6 +1062,7 @@ pub fn get_writing_analytics(config: &Config) -> Result<WritingAnalyticsSnapshot
 mod tests {
     use super::*;
     use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+    use base64::{Engine as _, engine::general_purpose};
 
     #[test]
     fn bundled_sqlite_round_trips_rows() {

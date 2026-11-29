@@ -20,7 +20,7 @@ use serde::Serialize;
 /// app scores against is always the set the tests use. A second copy would
 /// drift, and the app would quietly keep scoring an older corpus.
 pub const SEED_GOLDEN_JSON: &str =
-    include_str!("../../../../crates/elocutio-analysis/tests/data/seed_golden.json");
+    include_str!("../../elocutio-analysis/tests/data/seed_golden.json");
 
 /// The outcome of running the resolver against the golden set.
 #[derive(Debug, Clone, Serialize)]
