@@ -84,6 +84,7 @@ pub(crate) fn create_broker(policy: IntegrationPolicy) -> DynBroker {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn hook_cursor_position() -> Option<egui::Pos2> {
     DESKTOP_HOOKS
         .get()

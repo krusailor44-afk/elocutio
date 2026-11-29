@@ -27,6 +27,12 @@ tokio = { version = "1.52.1", default-features = false, features = [
     "time",
 ] }
 tracing = "0.1.44"
+# Listed directly so tauri_build discovers plugin capability schemas.
+tauri-plugin-opener = "2.5.4"
+tauri-plugin-os = "2.3.2"
+tauri-plugin-notification = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-autostart = "2.5.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri = { version = "2.11.1", features = ["custom-protocol", "image-png", "tray-icon", "macos-private-api"] }

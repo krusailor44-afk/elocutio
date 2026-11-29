@@ -19,6 +19,12 @@ egui = "0.34.1"
 harper-core = { path = "../../../vendor/harper/harper-core", default-features = false, features = ["concurrent"] }
 is-macro = "0.3.7"
 tauri = { version = "2.11.1", features = ["custom-protocol", "image-png", "tray-icon"] }
+# Listed directly so tauri_build discovers plugin capability schemas.
+tauri-plugin-opener = "2.5.4"
+tauri-plugin-os = "2.3.2"
+tauri-plugin-notification = "2"
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-autostart = "2.5.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62.2", features = [
