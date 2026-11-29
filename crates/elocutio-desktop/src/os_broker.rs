@@ -554,7 +554,10 @@ mod span_replacement_tests {
 
     #[test]
     fn rejects_ambiguous_or_removed_span() {
-        assert!(apply_char_span_to_text("tehre one", "tehre and tehre", 0, 5, "there").is_none());
+        assert!(
+            apply_char_span_to_text("first: tehre", "modified: tehre and tehre", 7, 12, "there")
+                .is_none()
+        );
         assert!(apply_char_span_to_text("hello tehre", "hello world", 6, 11, "there").is_none());
     }
 

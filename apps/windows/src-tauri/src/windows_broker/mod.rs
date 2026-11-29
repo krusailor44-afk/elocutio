@@ -159,7 +159,8 @@ impl OsBroker for WindowsBroker {
             None => return None,
         }
 
-        let snapshot = match self.lock_service().get_field_snapshot() {
+        let field_outcome = self.lock_service().get_field_snapshot();
+        let snapshot = match field_outcome {
             FieldSnapshotOutcome::Found(snapshot) => snapshot,
             FieldSnapshotOutcome::Sensitive | FieldSnapshotOutcome::None => {
                 self.clear_active_field_state();
