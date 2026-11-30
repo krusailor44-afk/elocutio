@@ -2,6 +2,7 @@ node_modules/
 target/
 vendor/
 apps/macos/src-tauri/gen/
+apps/windows/src-tauri/gen/
 dist/
 build/
 docs/
