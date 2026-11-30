@@ -35,7 +35,8 @@ fn json_list(key: &str) -> Vec<String> {
 mod tests {
     use super::json_list;
     use crate::app_matrix::{
-        OVERLAY_PROBE_ALLOWED, OVERLAY_SUPPORTED, TARGET_OVERLAY_APPS, WRITE_LADDER_VERIFIED,
+        OVERLAY_PROBE_ALLOWED, OVERLAY_SUPPORTED, TARGET_OVERLAY_APPS, WINDOWS_OVERLAY_SUPPORTED,
+        WINDOWS_TARGET_APPS, WINDOWS_UNTESTED_APPS, WRITE_LADDER_VERIFIED,
     };
 
     #[test]
@@ -96,6 +97,45 @@ mod tests {
             TARGET_OVERLAY_APPS.len(),
             5,
             "the M0 gate is an overlay in five apps"
+        );
+    }
+
+    #[test]
+    fn the_json_windows_target_list_matches_the_rust_list() {
+        let json_targets = json_list("windowsTargetApps");
+        assert_eq!(
+            json_targets,
+            WINDOWS_TARGET_APPS
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>(),
+            "app_matrix.json and app_matrix.rs disagree about windowsTargetApps"
+        );
+    }
+
+    #[test]
+    fn the_json_windows_overlay_supported_matches_the_rust_list() {
+        let json_supported = json_list("windowsOverlaySupported");
+        assert_eq!(
+            json_supported,
+            WINDOWS_OVERLAY_SUPPORTED
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>(),
+            "app_matrix.json and app_matrix.rs disagree about windowsOverlaySupported"
+        );
+    }
+
+    #[test]
+    fn the_json_windows_untested_apps_matches_the_rust_list() {
+        let json_untested = json_list("windowsUntestedApps");
+        assert_eq!(
+            json_untested,
+            WINDOWS_UNTESTED_APPS
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>(),
+            "app_matrix.json and app_matrix.rs disagree about windowsUntestedApps"
         );
     }
 }

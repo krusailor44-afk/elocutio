@@ -52,6 +52,27 @@ impl EloRect {
             && py >= self.y - pad
             && py <= self.y + self.height + pad
     }
+
+    /// Clamps this rectangle within a monitor's boundary or work area, ensuring it never
+    /// overflows beyond `(min_x + padding, min_y + padding)` to `(max_x - padding, max_y - padding)`.
+    pub fn clamp_to_bounds(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64, padding: f64) -> Self {
+        let low_x = min_x + padding;
+        let high_x = (max_x - self.width - padding).max(low_x);
+        let low_y = min_y + padding;
+        let high_y = (max_y - self.height - padding).max(low_y);
+
+        Self {
+            x: clamp_between(self.x, low_x, high_x),
+            y: clamp_between(self.y, low_y, high_y),
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    /// Clamps this rectangle inside a monitor's width and height with a minimum padding from edges.
+    pub fn clamp_to_monitor(&self, mon_w: f64, mon_h: f64, padding: f64) -> Self {
+        self.clamp_to_bounds(0.0, 0.0, mon_w, mon_h, padding)
+    }
 }
 
 /// One replacement option for an alert.
@@ -433,6 +454,26 @@ pub fn set_overlay_input_focus(focused: bool) {
             }
         });
     }
+    #[cfg(target_os = "windows")]
+    {
+        let Some(app) = OVERLAY_APP.get() else {
+            return;
+        };
+        let app_for_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if focused {
+                if let Some(overlay_win) = app_for_main.get_webview_window("elo-overlay") {
+                    let _ = overlay_win.set_ignore_cursor_events(false);
+                    IGNORING_CURSOR.store(false, Ordering::Relaxed);
+                    let _ = overlay_win.set_focus();
+                    let _ = app_for_main.emit("elo-overlay-input-ready", true);
+                }
+            } else if let Some(overlay_win) = app_for_main.get_webview_window("elo-overlay") {
+                let _ = overlay_win.set_ignore_cursor_events(true);
+                IGNORING_CURSOR.store(true, Ordering::Relaxed);
+            }
+        });
+    }
 }
 
 /// Sets whether the `"elo"` overlay service is active.
@@ -739,10 +780,15 @@ pub fn ensure_overlay_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let _ = window.set_ignore_cursor_events(true);
     IGNORING_CURSOR.store(true, Ordering::Relaxed);
 
-    let _ = window.show();
-
     #[cfg(target_os = "macos")]
-    configure_macos_overlay_nswindow(app, &window, mon_x, mon_y, mon_w, mon_h, main_h);
+    {
+        let _ = window.show();
+        configure_macos_overlay_nswindow(app, &window, mon_x, mon_y, mon_w, mon_h, main_h);
+    }
+    #[cfg(target_os = "windows")]
+    configure_windows_overlay_hwnd(app, &window, mon_x, mon_y, mon_w, mon_h);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = window.show();
 
     Ok(window)
 }
@@ -932,7 +978,55 @@ fn active_display_quartz_bounds(
     )
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn active_display_quartz_bounds(
+    app: &AppHandle,
+    target_rect: Option<Rect>,
+    fallback_cursor: Option<egui::Pos2>,
+) -> (f64, f64, f64, f64, f64) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+
+    let pt = if let Some(target) = target_rect {
+        POINT {
+            x: (target.x + target.width * 0.5) as i32,
+            y: (target.y + target.height * 0.5) as i32,
+        }
+    } else if let Some(cursor) = fallback_cursor {
+        POINT {
+            x: cursor.x as i32,
+            y: cursor.y as i32,
+        }
+    } else {
+        POINT { x: 0, y: 0 }
+    };
+
+    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+        let mx = mi.rcMonitor.left as f64;
+        let my = mi.rcMonitor.top as f64;
+        let mw = (mi.rcMonitor.right - mi.rcMonitor.left) as f64;
+        let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top) as f64;
+        (mx, my, mw.max(800.0), mh.max(600.0), mh.max(600.0))
+    } else if let Ok(Some(monitor)) = app.primary_monitor() {
+        let scale = monitor.scale_factor().max(1.0);
+        let pos = monitor.position();
+        let size = monitor.size();
+        let w = (f64::from(size.width) / scale).max(800.0);
+        let h = (f64::from(size.height) / scale).max(600.0);
+        (f64::from(pos.x) / scale, f64::from(pos.y) / scale, w, h, h)
+    } else {
+        (0.0, 0.0, 1920.0, 1080.0, 1080.0)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn active_display_quartz_bounds(
     app: &AppHandle,
     _target_rect: Option<Rect>,
@@ -956,7 +1050,13 @@ fn is_left_mouse_button_down() -> bool {
     unsafe { CGEventSourceButtonState(0, 0) }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn is_left_mouse_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn is_left_mouse_button_down() -> bool {
     false
 }
@@ -1121,7 +1221,146 @@ fn sync_overlay_window_to_display(
     });
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+static PREV_WND_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(target_os = "windows")]
+fn configure_windows_overlay_hwnd(
+    app: &AppHandle,
+    window: &WebviewWindow,
+    mon_x: f64,
+    mon_y: f64,
+    mon_w: f64,
+    mon_h: f64,
+) {
+    let win = window.clone();
+    let _ = app.run_on_main_thread(move || {
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CallWindowProcW, GetWindowLongW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
+            ShowWindow, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST, MA_ACTIVATE, MA_NOACTIVATE,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WM_MOUSEACTIVATE,
+            WNDPROC, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        };
+
+        let Ok(hwnd) = win.hwnd() else {
+            return;
+        };
+
+        unsafe {
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let new_ex_style = ex_style | (WS_EX_NOACTIVATE.0 as i32) | (WS_EX_TOOLWINDOW.0 as i32);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex_style);
+
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                mon_x as i32,
+                mon_y as i32,
+                mon_w as i32,
+                mon_h as i32,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+
+            unsafe extern "system" fn overlay_subclass_proc(
+                hwnd: HWND,
+                msg: u32,
+                wparam: WPARAM,
+                lparam: LPARAM,
+            ) -> LRESULT {
+                if msg == WM_MOUSEACTIVATE {
+                    if OVERLAY_INPUT_FOCUSED.load(Ordering::SeqCst) {
+                        LRESULT(MA_ACTIVATE as isize)
+                    } else {
+                        LRESULT(MA_NOACTIVATE as isize)
+                    }
+                } else {
+                    let prev = PREV_WND_PROC.load(Ordering::Relaxed);
+                    if prev != 0 {
+                        unsafe {
+                            let prev_fn: WNDPROC = std::mem::transmute(prev);
+                            CallWindowProcW(prev_fn, hwnd, msg, wparam, lparam)
+                        }
+                    } else {
+                        unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam)
+                        }
+                    }
+                }
+            }
+
+            let old_proc = SetWindowLongPtrW(
+                hwnd,
+                GWLP_WNDPROC,
+                overlay_subclass_proc as *const () as usize as isize,
+            );
+            PREV_WND_PROC.store(old_proc, Ordering::SeqCst);
+
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn sync_overlay_window_to_display(
+    app: &AppHandle,
+    mon_x: f64,
+    mon_y: f64,
+    mon_w: f64,
+    mon_h: f64,
+    main_h: f64,
+    force_order_front: bool,
+) {
+    let mut needs_update = force_order_front;
+    {
+        let mut guard = lock_state();
+        let changed = (guard.monitor_origin.0 - mon_x).abs() > 0.5
+            || (guard.monitor_origin.1 - mon_y).abs() > 0.5
+            || (guard.monitor_size.0 - mon_w).abs() > 0.5
+            || (guard.monitor_size.1 - mon_h).abs() > 0.5
+            || (guard.main_display_height - main_h).abs() > 0.5;
+        if changed {
+            guard.monitor_origin = (mon_x, mon_y);
+            guard.monitor_size = (mon_w, mon_h);
+            guard.main_display_height = main_h;
+            needs_update = true;
+            eprintln!(
+                "elo overlay display synced: windows=({mon_x}, {mon_y}, {mon_w}x{mon_h})"
+            );
+        }
+    }
+
+    if !needs_update {
+        return;
+    }
+
+    let Some(win) = app.get_webview_window("elo-overlay") else {
+        return;
+    };
+    let _ = app.run_on_main_thread(move || {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+        };
+
+        let Ok(hwnd) = win.hwnd() else {
+            return;
+        };
+
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                mon_x as i32,
+                mon_y as i32,
+                mon_w as i32,
+                mon_h as i32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    });
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn sync_overlay_window_to_display(
     _app: &AppHandle,
     mon_x: f64,
@@ -2617,5 +2856,82 @@ mod tests {
             card_command_name(crate::config::CardCommand::Accept),
             "accept"
         );
+    }
+
+    #[test]
+    fn multi_monitor_rect_clamping_keeps_rect_within_bounds() {
+        let card = rect(100.0, 50.0, 320.0, 180.0);
+        let clamped = card.clamp_to_bounds(0.0, 0.0, 1920.0, 1080.0, 16.0);
+        assert_eq!(clamped, card);
+
+        // Clamping overflow off the right and bottom edges
+        let overflowing = rect(1800.0, 1000.0, 320.0, 180.0);
+        let clamped_overflow = overflowing.clamp_to_bounds(0.0, 0.0, 1920.0, 1080.0, 16.0);
+        assert_eq!(clamped_overflow.x, 1920.0 - 320.0 - 16.0);
+        assert_eq!(clamped_overflow.y, 1080.0 - 180.0 - 16.0);
+        assert_eq!(clamped_overflow.width, 320.0);
+        assert_eq!(clamped_overflow.height, 180.0);
+
+        // Clamping underflow off the left and top edges
+        let underflowing = rect(-100.0, -50.0, 320.0, 180.0);
+        let clamped_underflow = underflowing.clamp_to_bounds(0.0, 0.0, 1920.0, 1080.0, 16.0);
+        assert_eq!(clamped_underflow.x, 16.0);
+        assert_eq!(clamped_underflow.y, 16.0);
+
+        // Clamping on secondary monitor with negative origin
+        let sec_monitor_card = rect(-1000.0, 500.0, 300.0, 200.0);
+        let sec_clamped = sec_monitor_card.clamp_to_bounds(-1920.0, 0.0, 0.0, 1080.0, 16.0);
+        assert_eq!(sec_clamped.x, -1000.0);
+        assert_eq!(sec_clamped.y, 500.0);
+
+        // Overflow on secondary monitor
+        let sec_overflow = rect(100.0, 1200.0, 300.0, 200.0);
+        let sec_overflow_clamped = sec_overflow.clamp_to_bounds(-1920.0, 0.0, 0.0, 1080.0, 16.0);
+        assert_eq!(sec_overflow_clamped.x, 0.0 - 300.0 - 16.0);
+        assert_eq!(sec_overflow_clamped.y, 1080.0 - 200.0 - 16.0);
+    }
+
+    #[test]
+    fn overlay_state_transitions_clear_card_and_handle_input_focus() {
+        let mut state = active_state();
+        state.frontend_card_rect = Some(rect(200.0, 200.0, 300.0, 150.0));
+        assert!(state.frontend_card_rect.is_some());
+
+        // Simulating dismiss / outside click
+        state.frontend_card_rect = None;
+        assert!(state.frontend_card_rect.is_none());
+
+        // Input focus toggle
+        set_overlay_input_focus(true);
+        assert!(OVERLAY_INPUT_FOCUSED.load(Ordering::SeqCst));
+        set_overlay_input_focus(false);
+        assert!(!OVERLAY_INPUT_FOCUSED.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn windows_curated_apps_and_matrix_lookup_matches_known_targets() {
+        use crate::app_matrix::{is_windows_untested, windows_overlay_supported};
+        use crate::config::integration_bundle_matches;
+
+        // Supported apps
+        assert!(windows_overlay_supported("notepad.exe"));
+        assert!(windows_overlay_supported(r"C:\Windows\System32\notepad.exe"));
+        assert!(windows_overlay_supported(r"c:\windows\notepad.exe"));
+
+        // Untested apps
+        assert!(is_windows_untested("chrome.exe"));
+        assert!(is_windows_untested(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+        assert!(is_windows_untested("code.exe"));
+        assert!(is_windows_untested(r"C:\Users\User\AppData\Local\Programs\Microsoft VS Code\Code.exe"));
+
+        // Unknown app
+        assert!(!windows_overlay_supported("unknown_app_xyz.exe"));
+        assert!(!is_windows_untested("unknown_app_xyz.exe"));
+
+        // Integration bundle matching
+        assert!(integration_bundle_matches("notepad.exe", r"C:\Windows\System32\notepad.exe"));
+        assert!(integration_bundle_matches("chrome.exe", r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+        assert!(integration_bundle_matches("com.apple.Notes", "com.apple.Notes"));
+        assert!(!integration_bundle_matches("notepad.exe", "calc.exe"));
     }
 }

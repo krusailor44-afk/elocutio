@@ -37,7 +37,19 @@ impl Integration {
         ];
 
         #[cfg(target_os = "windows")]
-        let integrations: [&str; 0] = [];
+        let integrations = [
+            "notepad.exe",
+            "chrome.exe",
+            "msedge.exe",
+            "code.exe",
+            "slack.exe",
+            "discord.exe",
+            "winword.exe",
+            "outlook.exe",
+            "teams.exe",
+            "obsidian.exe",
+            "notion.exe",
+        ];
 
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let integrations: [&str; 0] = [];
