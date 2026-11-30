@@ -64,32 +64,27 @@ pub const WINDOWS_UNTESTED_APPS: &[&str] = &["chrome.exe", "msedge.exe", "code.e
 /// The Windows apps where the write path has been verified interactively.
 pub const WINDOWS_WRITE_LADDER_VERIFIED: &[&str] = &[];
 
+fn windows_executable_name(app_name: &str) -> &str {
+    let trimmed = app_name.trim();
+    trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed)
+}
+
+fn windows_app_matches(app_name: &str, list: &[&str]) -> bool {
+    let trimmed = app_name.trim();
+    let exe_name = windows_executable_name(trimmed);
+    list.iter().any(|&target| {
+        trimmed.eq_ignore_ascii_case(target) || exe_name.eq_ignore_ascii_case(target)
+    })
+}
+
 /// Checks whether an app path or filename is recognized as overlay-supported on Windows.
 pub fn windows_overlay_supported(app_name: &str) -> bool {
-    let app_name = app_name.trim();
-    WINDOWS_OVERLAY_SUPPORTED.iter().any(|&target| {
-        if app_name.eq_ignore_ascii_case(target) {
-            return true;
-        }
-        std::path::Path::new(app_name)
-            .file_name()
-            .and_then(|f| f.to_str())
-            .is_some_and(|f| f.eq_ignore_ascii_case(target))
-    })
+    windows_app_matches(app_name, WINDOWS_OVERLAY_SUPPORTED)
 }
 
 /// Checks whether an app path or filename is marked untested on Windows.
 pub fn is_windows_untested(app_name: &str) -> bool {
-    let app_name = app_name.trim();
-    WINDOWS_UNTESTED_APPS.iter().any(|&target| {
-        if app_name.eq_ignore_ascii_case(target) {
-            return true;
-        }
-        std::path::Path::new(app_name)
-            .file_name()
-            .and_then(|f| f.to_str())
-            .is_some_and(|f| f.eq_ignore_ascii_case(target))
-    })
+    windows_app_matches(app_name, WINDOWS_UNTESTED_APPS)
 }
 
 /// Whether the overlay draws in the given bundle identifier.

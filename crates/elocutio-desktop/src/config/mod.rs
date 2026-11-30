@@ -308,13 +308,15 @@ pub(crate) fn integration_bundle_matches(configured_id: &str, candidate_id: &str
     if configured_id.eq_ignore_ascii_case(candidate_id) {
         return true;
     }
-    #[cfg(target_os = "windows")]
-    {
-        use std::path::Path;
-        let conf_file = Path::new(configured_id)
-            .file_name()
-            .and_then(|f| f.to_str());
-        let cand_file = Path::new(candidate_id).file_name().and_then(|f| f.to_str());
+    if configured_id.contains(['\\', '/']) || candidate_id.contains(['\\', '/']) {
+        let conf_file = configured_id
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|s| !s.is_empty());
+        let cand_file = candidate_id
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|s| !s.is_empty());
         if let (Some(cf), Some(cd)) = (conf_file, cand_file) {
             return cf.eq_ignore_ascii_case(cd);
         }
