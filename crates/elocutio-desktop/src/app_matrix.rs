@@ -59,12 +59,7 @@ pub const WINDOWS_TARGET_APPS: &[&str] = &[
 pub const WINDOWS_OVERLAY_SUPPORTED: &[&str] = &["notepad.exe"];
 
 /// The Windows apps queued for interactive verification.
-pub const WINDOWS_UNTESTED_APPS: &[&str] = &[
-    "chrome.exe",
-    "msedge.exe",
-    "code.exe",
-    "slack.exe",
-];
+pub const WINDOWS_UNTESTED_APPS: &[&str] = &["chrome.exe", "msedge.exe", "code.exe", "slack.exe"];
 
 /// The Windows apps where the write path has been verified interactively.
 pub const WINDOWS_WRITE_LADDER_VERIFIED: &[&str] = &[];

@@ -177,9 +177,9 @@ impl Config {
     pub fn is_integration_enabled(&self, bundle_id: &str) -> bool {
         let bundle_id = bundle_id.trim();
         let integrations: &[Integration] = &self.integrations;
-        integrations
-            .iter()
-            .any(|integration| integration.enabled && integration_bundle_matches(&integration.bundle_id, bundle_id))
+        integrations.iter().any(|integration| {
+            integration.enabled && integration_bundle_matches(&integration.bundle_id, bundle_id)
+        })
     }
 
     /// Whether the app is on the blocklist.
@@ -202,7 +202,11 @@ impl Config {
         if bundle_id.is_empty() {
             return;
         }
-        if !self.blocklist.iter().any(|blocked| integration_bundle_matches(blocked, bundle_id)) {
+        if !self
+            .blocklist
+            .iter()
+            .any(|blocked| integration_bundle_matches(blocked, bundle_id))
+        {
             self.blocklist.push(bundle_id.to_string());
             self.blocklist.sort();
         }
@@ -310,9 +314,7 @@ pub(crate) fn integration_bundle_matches(configured_id: &str, candidate_id: &str
         let conf_file = Path::new(configured_id)
             .file_name()
             .and_then(|f| f.to_str());
-        let cand_file = Path::new(candidate_id)
-            .file_name()
-            .and_then(|f| f.to_str());
+        let cand_file = Path::new(candidate_id).file_name().and_then(|f| f.to_str());
         if let (Some(cf), Some(cd)) = (conf_file, cand_file) {
             return cf.eq_ignore_ascii_case(cd);
         }

@@ -55,7 +55,14 @@ impl EloRect {
 
     /// Clamps this rectangle within a monitor's boundary or work area, ensuring it never
     /// overflows beyond `(min_x + padding, min_y + padding)` to `(max_x - padding, max_y - padding)`.
-    pub fn clamp_to_bounds(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64, padding: f64) -> Self {
+    pub fn clamp_to_bounds(
+        &self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        padding: f64,
+    ) -> Self {
         let low_x = min_x + padding;
         let high_x = (max_x - self.width - padding).max(low_x);
         let low_y = min_y + padding;
@@ -986,7 +993,7 @@ fn active_display_quartz_bounds(
 ) -> (f64, f64, f64, f64, f64) {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     };
 
     let pt = if let Some(target) = target_rect {
@@ -1237,10 +1244,10 @@ fn configure_windows_overlay_hwnd(
     let _ = app.run_on_main_thread(move || {
         use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
-            CallWindowProcW, GetWindowLongW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
-            ShowWindow, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST, MA_ACTIVATE, MA_NOACTIVATE,
-            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WM_MOUSEACTIVATE,
-            WNDPROC, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            CallWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetWindowLongW, HWND_TOPMOST, MA_ACTIVATE,
+            MA_NOACTIVATE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+            SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, WM_MOUSEACTIVATE, WNDPROC,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         };
 
         let Ok(hwnd) = win.hwnd() else {
@@ -1283,7 +1290,9 @@ fn configure_windows_overlay_hwnd(
                         }
                     } else {
                         unsafe {
-                            windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam)
+                            windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(
+                                hwnd, msg, wparam, lparam,
+                            )
                         }
                     }
                 }
@@ -1324,9 +1333,7 @@ fn sync_overlay_window_to_display(
             guard.monitor_size = (mon_w, mon_h);
             guard.main_display_height = main_h;
             needs_update = true;
-            eprintln!(
-                "elo overlay display synced: windows=({mon_x}, {mon_y}, {mon_w}x{mon_h})"
-            );
+            eprintln!("elo overlay display synced: windows=({mon_x}, {mon_y}, {mon_w}x{mon_h})");
         }
     }
 
@@ -1339,7 +1346,7 @@ fn sync_overlay_window_to_display(
     };
     let _ = app.run_on_main_thread(move || {
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+            HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
         };
 
         let Ok(hwnd) = win.hwnd() else {
@@ -2915,23 +2922,38 @@ mod tests {
 
         // Supported apps
         assert!(windows_overlay_supported("notepad.exe"));
-        assert!(windows_overlay_supported(r"C:\Windows\System32\notepad.exe"));
+        assert!(windows_overlay_supported(
+            r"C:\Windows\System32\notepad.exe"
+        ));
         assert!(windows_overlay_supported(r"c:\windows\notepad.exe"));
 
         // Untested apps
         assert!(is_windows_untested("chrome.exe"));
-        assert!(is_windows_untested(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+        assert!(is_windows_untested(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        ));
         assert!(is_windows_untested("code.exe"));
-        assert!(is_windows_untested(r"C:\Users\User\AppData\Local\Programs\Microsoft VS Code\Code.exe"));
+        assert!(is_windows_untested(
+            r"C:\Users\User\AppData\Local\Programs\Microsoft VS Code\Code.exe"
+        ));
 
         // Unknown app
         assert!(!windows_overlay_supported("unknown_app_xyz.exe"));
         assert!(!is_windows_untested("unknown_app_xyz.exe"));
 
         // Integration bundle matching
-        assert!(integration_bundle_matches("notepad.exe", r"C:\Windows\System32\notepad.exe"));
-        assert!(integration_bundle_matches("chrome.exe", r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
-        assert!(integration_bundle_matches("com.apple.Notes", "com.apple.Notes"));
+        assert!(integration_bundle_matches(
+            "notepad.exe",
+            r"C:\Windows\System32\notepad.exe"
+        ));
+        assert!(integration_bundle_matches(
+            "chrome.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        ));
+        assert!(integration_bundle_matches(
+            "com.apple.Notes",
+            "com.apple.Notes"
+        ));
         assert!(!integration_bundle_matches("notepad.exe", "calc.exe"));
     }
 }
