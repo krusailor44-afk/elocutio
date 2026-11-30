@@ -20,7 +20,11 @@ commit `f4ebc61d77df1fc00b6aa8bc604e91af3534dad1` (see `../../upstream.lock`).
    was removed, `default` is now `["concurrent"]`, and a no-op `thesaurus`
    feature stub remains so existing `cfg(feature = "thesaurus")` code compiles
    without warnings. This does not change grammar checking.
-2. No source edits to the linting logic. Elocutio-specific behavior lives in
+2. **`harper-core` uses `zip` 9.** Upstream pins `zip` 8.6, which has open
+   RustSec advisories (RUSTSEC-2026-0429, -0545 to -0548). The dependency is
+   bumped to `zip` 9.0.5+, and `weirpack/mod.rs` handles the now-fallible
+   `ZipFile::name()`. Drop this patch once upstream moves to `zip` 9.
+3. No source edits to the linting logic. Elocutio-specific behavior lives in
    `apps/macos`, not here.
 
 If you need the thesaurus later, restore the dependency from upstream and add
@@ -32,7 +36,7 @@ Do not run a blind copy over this directory. Follow `../../UPSTREAM.md`:
 
 1. Fetch the desired Harper tag into `.upstream/harper`.
 2. Diff the four crates against this directory.
-3. Copy only the upstream changes, re-apply the thesaurus patch, and record the
+3. Copy only the upstream changes, re-apply the thesaurus and `zip` patches, and record the
    new commit in `upstream.lock`.
 4. Rebuild `apps/macos` and run the overlay matrix in
    `docs/M0-VERIFICATION.md`.

@@ -1,10 +1,18 @@
 # cargo-audit config, read from the repo root by CI.
 [advisories]
 ignore = [
-  # zip: ZipArchive::extract() mishandles symlinks, permissions and SUID bits.
-  # harper-core (weirpack) and candle-core only read entries; neither calls
-  # extract(). The fix needs zip 9, which candle-core does not support yet.
+  # zip < 9: these advisories only remain for zip 7.2, pulled in by
+  # candle-core 0.9 through burn's weak `burn-candle?/std` feature. Cargo keeps
+  # weak optional dependencies in the lockfile, but nothing enables burn's
+  # `candle` feature, so candle-core and zip 7.2 are never built. The zip that
+  # is built (harper-core's) is on 9.x. Drop these when burn no longer locks
+  # candle-core 0.9.
   "RUSTSEC-2026-0367",
   "RUSTSEC-2026-0368",
   "RUSTSEC-2026-0369",
+  "RUSTSEC-2026-0429",
+  "RUSTSEC-2026-0545",
+  "RUSTSEC-2026-0546",
+  "RUSTSEC-2026-0547",
+  "RUSTSEC-2026-0548",
 ]
