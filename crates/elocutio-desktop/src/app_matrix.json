@@ -16,22 +16,9 @@
     "com.google.Chrome"
   ],
   "writeLadderVerified": ["com.apple.TextEdit", "com.apple.Safari", "com.google.Chrome"],
-  "windowsTargetApps": [
-    "notepad.exe",
-    "chrome.exe",
-    "msedge.exe",
-    "code.exe",
-    "slack.exe"
-  ],
-  "windowsOverlaySupported": [
-    "notepad.exe"
-  ],
-  "windowsUntestedApps": [
-    "chrome.exe",
-    "msedge.exe",
-    "code.exe",
-    "slack.exe"
-  ],
+  "windowsTargetApps": ["notepad.exe", "chrome.exe", "msedge.exe", "code.exe", "slack.exe"],
+  "windowsOverlaySupported": ["notepad.exe"],
+  "windowsUntestedApps": ["chrome.exe", "msedge.exe", "code.exe", "slack.exe"],
   "windowsWriteLadderVerified": [],
   "notes": {
     "com.apple.mail": "Compose exposes a text element but never produces usable text-range bounds, so no overlay.",
