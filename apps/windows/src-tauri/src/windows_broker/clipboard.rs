@@ -25,8 +25,9 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_A, VK_CONTROL, VK_V,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_A, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU,
+    VK_RBUTTON, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
@@ -401,12 +402,29 @@ pub fn activate_window(window: isize) -> bool {
 
 /// Synthesizes `Ctrl+V` in the active foreground window.
 pub fn send_ctrl_v() -> Result<(), String> {
+    wait_for_pointer_and_modifier_release();
     send_ctrl_chord(VK_V, "Ctrl+V")
 }
 
 /// Synthesizes `Ctrl+A` in the active foreground window.
 pub fn send_ctrl_a() -> Result<(), String> {
+    wait_for_pointer_and_modifier_release();
     send_ctrl_chord(VK_A, "Ctrl+A")
+}
+
+fn wait_for_pointer_and_modifier_release() {
+    let keys = [
+        VK_LBUTTON, VK_RBUTTON, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_CONTROL,
+    ];
+    for _ in 0..8 {
+        let any_down = keys
+            .iter()
+            .any(|&vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0);
+        if !any_down {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
 }
 
 fn keyboard_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {

@@ -49,6 +49,9 @@ pub struct FieldSnapshot {
     pub field_rect: Option<Rect>,
     pub selection: Option<SelectionSnapshot>,
     pub is_readonly: bool,
+    pub supports_text_pattern: bool,
+    pub is_document_control: bool,
+    pub is_word_document: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -511,6 +514,11 @@ fn get_field_snapshot_job(automation: &UIAutomation, args: Vec<JobArgument>) -> 
     let selection = selection_snapshot_for_element(&element, scale);
     let pid = i32::try_from(window_pid(*window)).unwrap_or(0);
     let is_readonly = element_is_readonly(&element);
+    let is_document_control = matches!(element.get_control_type(), Ok(ControlType::Document));
+    let supports_text_pattern = element.get_pattern::<UITextPattern>().is_ok();
+    let is_word_document = is_document_control
+        && (element.get_classname().ok().as_deref() == Some("_WwG")
+            || window_class_name(*window) == "OpusApp");
 
     JobResult::Field(FieldSnapshotOutcome::Found(FieldSnapshot {
         window: *window,
@@ -519,7 +527,24 @@ fn get_field_snapshot_job(automation: &UIAutomation, args: Vec<JobArgument>) -> 
         field_rect,
         selection,
         is_readonly,
+        supports_text_pattern,
+        is_document_control,
+        is_word_document,
     }))
+}
+
+fn window_class_name(window: isize) -> String {
+    let mut class_name = [0u16; 128];
+    let len = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetClassNameW(
+            HWND(window as *mut c_void),
+            &mut class_name,
+        )
+    };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&class_name[..len as usize])
 }
 
 fn set_value_job(automation: &UIAutomation, mut arguments: Vec<JobArgument>) -> JobResult {

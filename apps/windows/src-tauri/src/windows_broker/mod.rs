@@ -579,6 +579,24 @@ fn replace_entire_field_on_service(
     Ok(applied)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpanWriteStrategy {
+    FullFieldValuePattern,
+    SpanSelectAndPaste,
+}
+
+fn choose_span_write_strategy(
+    supports_text_pattern: bool,
+    is_document_control: bool,
+    is_word_document: bool,
+) -> SpanWriteStrategy {
+    if supports_text_pattern || is_document_control || is_word_document {
+        SpanWriteStrategy::SpanSelectAndPaste
+    } else {
+        SpanWriteStrategy::FullFieldValuePattern
+    }
+}
+
 fn apply_span_on_service(
     service: &Arc<Mutex<AutomationService>>,
     source_text: &str,
@@ -612,21 +630,29 @@ fn apply_span_on_service(
     let live_chars: Vec<char> = snapshot.text.chars().collect();
     let (utf16_start, utf16_len) = char_span_to_utf16(&live_chars, live_start, live_end);
 
+    let write_strategy = choose_span_write_strategy(
+        snapshot.supports_text_pattern,
+        snapshot.is_document_control,
+        snapshot.is_word_document,
+    );
     let mut applied = false;
-    match lock_automation(service).set_value_with_readback(
-        snapshot.window,
-        Some(&snapshot.text),
-        &updated,
-    ) {
-        ValueWriteOutcome::Sensitive => {
-            return Err("Refusing to modify a password or protected text field.".to_string());
+    let mut abort_full_field_fallback = write_strategy == SpanWriteStrategy::SpanSelectAndPaste;
+    if write_strategy == SpanWriteStrategy::FullFieldValuePattern {
+        match lock_automation(service).set_value_with_readback(
+            snapshot.window,
+            Some(&snapshot.text),
+            &updated,
+        ) {
+            ValueWriteOutcome::Sensitive => {
+                return Err("Refusing to modify a password or protected text field.".to_string());
+            }
+            ValueWriteOutcome::StaleText => {
+                elocutio_desktop::elo_overlay::request_refresh();
+                return Err("The text changed before the edit could be applied.".to_string());
+            }
+            ValueWriteOutcome::Applied => applied = true,
+            ValueWriteOutcome::FallbackNeeded => {}
         }
-        ValueWriteOutcome::StaleText => {
-            elocutio_desktop::elo_overlay::request_refresh();
-            return Err("The text changed before the edit could be applied.".to_string());
-        }
-        ValueWriteOutcome::Applied => applied = true,
-        ValueWriteOutcome::FallbackNeeded => {}
     }
 
     if !applied {
@@ -673,12 +699,20 @@ fn apply_span_on_service(
                 }
                 clipboard::restore(clip_snapshot);
                 paste_res?;
+                abort_full_field_fallback = true;
             }
             SpanSelectOutcome::Unsupported => {}
         }
     }
 
     if !applied {
+        if abort_full_field_fallback {
+            elocutio_desktop::elo_overlay::request_refresh();
+            return Err(
+                "Target text selection or paste verification did not confirm the edit; aborted safely."
+                    .to_string(),
+            );
+        }
         // Re-check that the live field still matches our pre-computed base before full-field paste.
         if let Ok(Some((_, _, current_live))) = lock_automation(service).get_text_checked()
             && texts_match_normalized(&snapshot.text, &current_live)
@@ -849,7 +883,10 @@ pub fn get_window_path(window_id: isize) -> WindowsResult<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{display_name_from_exe_path, suggestion_replacement};
+    use super::{
+        SpanWriteStrategy, choose_span_write_strategy, display_name_from_exe_path,
+        suggestion_replacement,
+    };
     use harper_core::linting::Suggestion;
     use std::path::Path;
 
@@ -881,5 +918,25 @@ mod tests {
             Some("chrome".to_string())
         );
         assert_eq!(display_name_from_exe_path(Path::new("")), None);
+    }
+
+    #[test]
+    fn rich_text_controls_always_use_span_selection_and_never_full_field_fallback() {
+        assert_eq!(
+            choose_span_write_strategy(true, false, false),
+            SpanWriteStrategy::SpanSelectAndPaste
+        );
+        assert_eq!(
+            choose_span_write_strategy(false, true, false),
+            SpanWriteStrategy::SpanSelectAndPaste
+        );
+        assert_eq!(
+            choose_span_write_strategy(false, false, true),
+            SpanWriteStrategy::SpanSelectAndPaste
+        );
+        assert_eq!(
+            choose_span_write_strategy(false, false, false),
+            SpanWriteStrategy::FullFieldValuePattern
+        );
     }
 }
