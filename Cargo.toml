@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-exclude = ["apps/macos/src-tauri", "vendor/harper"]
+exclude = [
+    "apps/macos/src-tauri",
+    "apps/windows/src-tauri",
+    "crates/elocutio-desktop",
+    "vendor/harper",
+]
 members = [
     "crates/elocutio-core",
     "crates/elocutio-analysis",

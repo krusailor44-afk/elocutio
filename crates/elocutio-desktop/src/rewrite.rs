@@ -17,8 +17,8 @@ use tauri_plugin_notification::NotificationExt;
 
 use crate::main_thread;
 
-use crate::os_broker::OsBroker;
-use crate::{PlatformBroker, openrouter, usage};
+use crate::os_broker::DynBroker;
+use crate::{openrouter, usage};
 
 const MAX_SELECTION_CHARS: usize = 12_000;
 
@@ -150,7 +150,7 @@ pub async fn apply_pending(app: &tauri::AppHandle) -> Result<String, String> {
     let replacement = pending.rewritten.clone();
     let replacement_for_paste = replacement.clone();
     let verified = main_thread::run_async(app, move |app| {
-        let state = app.state::<RwLock<PlatformBroker>>();
+        let state = app.state::<RwLock<DynBroker>>();
         let mut broker = state
             .write()
             .map_err(|error| format!("Could not lock the platform broker: {error}"))?;
@@ -176,7 +176,7 @@ pub async fn apply_pending(app: &tauri::AppHandle) -> Result<String, String> {
 /// Read the current selection, enforcing the length cap.
 async fn selected_text(app: &tauri::AppHandle) -> Result<String, String> {
     let text = main_thread::run_async(app, |app| {
-        let state = app.state::<RwLock<PlatformBroker>>();
+        let state = app.state::<RwLock<DynBroker>>();
         let mut broker = state
             .write()
             .map_err(|error| format!("Could not lock the platform broker: {error}"))?;
@@ -243,7 +243,7 @@ pub async fn rewrite_selection(app: &tauri::AppHandle) -> Result<String, String>
     let replacement = result.text;
     let replacement_for_paste = replacement.clone();
     let verified = main_thread::run_async(app, move |app| {
-        let state = app.state::<RwLock<PlatformBroker>>();
+        let state = app.state::<RwLock<DynBroker>>();
         let mut broker = state
             .write()
             .map_err(|error| format!("Could not lock the platform broker: {error}"))?;

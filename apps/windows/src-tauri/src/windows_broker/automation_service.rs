@@ -1,8 +1,8 @@
 use std::iter::once;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 
-use crate::rect::Rect;
 use crate::windows_broker::get_focused_monitor_scale;
+use elocutio_desktop::rect::Rect;
 use harper_core::{Span, linting::Suggestion};
 use is_macro::Is;
 use uiautomation::types::{Handle, TextPatternRangeEndpoint, TextUnit, TreeScope, UIProperty};

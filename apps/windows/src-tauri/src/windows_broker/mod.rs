@@ -1,10 +1,10 @@
 use crate::windows_broker::automation_service::AutomationService;
-use crate::{
+use cached::cached;
+use egui::Pos2;
+use elocutio_desktop::{
     os_broker::{AccessibilityPermissionStatus, AppSearchResult, OsBroker},
     rect::ActionableLint,
 };
-use cached::cached;
-use egui::Pos2;
 use harper_core::linting::Lint;
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;

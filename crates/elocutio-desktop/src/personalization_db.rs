@@ -12,12 +12,9 @@
 //! - `ai_token_usage`: Token and spend ledger per AI request
 
 use crate::config::Config;
-use base64::{Engine as _, engine::general_purpose};
 use harper_core::spell::Dictionary;
 use serde::{Deserialize, Serialize};
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::PathBuf;
-use std::ptr;
 
 pub const DB_FILENAME: &str = "elocutio.sqlite3";
 pub const SCHEMA_VERSION: u32 = 2;
@@ -97,122 +94,181 @@ pub struct PersonalizationDbStatus {
     pub recent_learned_edits: Vec<LearnedEditSummary>,
 }
 
-#[link(name = "sqlite3")]
-unsafe extern "C" {
-    fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut c_void) -> c_int;
-    fn sqlite3_close(db: *mut c_void) -> c_int;
-    fn sqlite3_exec(
-        db: *mut c_void,
-        sql: *const c_char,
-        callback: Option<
-            unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int,
-        >,
-        arg: *mut c_void,
-        errmsg: *mut *mut c_char,
-    ) -> c_int;
-    fn sqlite3_free(ptr: *mut c_void);
-    fn sqlite3_busy_timeout(db: *mut c_void, ms: c_int) -> c_int;
-}
-
-// macOS CommonCrypto (`libSystem.B.dylib`) AES-256-CBC + PBKDF2-HMAC-SHA256
-unsafe extern "C" {
-    fn CCKeyDerivationPBKDF(
-        algorithm: u32,
-        password: *const c_char,
-        password_len: usize,
-        salt: *const u8,
-        salt_len: usize,
-        prf: u32,
-        rounds: u32,
-        derived_key: *mut u8,
-        derived_key_len: usize,
-    ) -> i32;
-
-    fn CCCrypt(
-        op: u32,
-        alg: u32,
-        options: u32,
-        key: *const c_void,
-        key_length: usize,
-        iv: *const c_void,
-        data_in: *const c_void,
-        data_in_length: usize,
-        data_out: *mut c_void,
-        data_out_available: usize,
-        data_out_moved: *mut usize,
-    ) -> i32;
-}
-
-const K_CC_PBKDF2: u32 = 2;
-const K_CC_PRF_HMAC_ALG_SHA256: u32 = 3;
-const K_CC_DECRYPT: u32 = 1;
-const K_CC_ALGORITHM_AES128: u32 = 0; // AES block cipher (supports 128/192/256-bit keys)
-const K_CC_OPTION_PKCS7_PADDING: u32 = 1;
 const AES_256_KEY_LEN: usize = 32;
 const AES_BLOCK_IV_LEN: usize = 16;
 
-/// The key older builds encrypted `encrypted_credentials` rows with. It is
-/// derived from public values, so it is only used to read those rows once
-/// while migrating them into the Keychain.
-fn derive_vault_key_256() -> Result<[u8; AES_256_KEY_LEN], String> {
-    let user = std::env::var("USER").unwrap_or_else(|_| "macos-user".to_string());
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/default".to_string());
-    let passphrase = format!("elocutio.local.vault.v2::{user}::{home}");
-    let salt = b"app.elocutio.desktop.sqlite3.aes256.salt";
-    let mut derived = [0u8; AES_256_KEY_LEN];
-    let status = unsafe {
-        CCKeyDerivationPBKDF(
-            K_CC_PBKDF2,
-            passphrase.as_ptr() as *const c_char,
-            passphrase.len(),
-            salt.as_ptr(),
-            salt.len(),
-            K_CC_PRF_HMAC_ALG_SHA256,
-            10_000,
-            derived.as_mut_ptr(),
-            derived.len(),
-        )
-    };
-    if status != 0 {
-        return Err(format!("PBKDF2 key derivation failed ({status})"));
+#[cfg(target_os = "macos")]
+mod macos_common_crypto {
+    use super::{AES_256_KEY_LEN, AES_BLOCK_IV_LEN};
+    use base64::{Engine as _, engine::general_purpose};
+    use std::ffi::{c_char, c_void};
+
+    unsafe extern "C" {
+        fn CCKeyDerivationPBKDF(
+            algorithm: u32,
+            password: *const c_char,
+            password_len: usize,
+            salt: *const u8,
+            salt_len: usize,
+            prf: u32,
+            rounds: u32,
+            derived_key: *mut u8,
+            derived_key_len: usize,
+        ) -> i32;
+
+        fn CCCrypt(
+            op: u32,
+            alg: u32,
+            options: u32,
+            key: *const c_void,
+            key_length: usize,
+            iv: *const c_void,
+            data_in: *const c_void,
+            data_in_length: usize,
+            data_out: *mut c_void,
+            data_out_available: usize,
+            data_out_moved: *mut usize,
+        ) -> i32;
     }
-    Ok(derived)
+
+    const K_CC_PBKDF2: u32 = 2;
+    const K_CC_PRF_HMAC_ALG_SHA256: u32 = 3;
+    const K_CC_DECRYPT: u32 = 1;
+    const K_CC_ALGORITHM_AES128: u32 = 0; // AES block cipher (supports 128/192/256-bit keys)
+    const K_CC_OPTION_PKCS7_PADDING: u32 = 1;
+
+    /// The key older builds encrypted `encrypted_credentials` rows with. It is
+    /// derived from public values, so it is only used to read those rows once
+    /// while migrating them into the Keychain.
+    fn derive_vault_key_256() -> Result<[u8; AES_256_KEY_LEN], String> {
+        let user = std::env::var("USER").unwrap_or_else(|_| "macos-user".to_string());
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/default".to_string());
+        let passphrase = format!("elocutio.local.vault.v2::{user}::{home}");
+        let salt = b"app.elocutio.desktop.sqlite3.aes256.salt";
+        let mut derived = [0u8; AES_256_KEY_LEN];
+        let status = unsafe {
+            CCKeyDerivationPBKDF(
+                K_CC_PBKDF2,
+                passphrase.as_ptr() as *const c_char,
+                passphrase.len(),
+                salt.as_ptr(),
+                salt.len(),
+                K_CC_PRF_HMAC_ALG_SHA256,
+                10_000,
+                derived.as_mut_ptr(),
+                derived.len(),
+            )
+        };
+        if status != 0 {
+            return Err(format!("PBKDF2 key derivation failed ({status})"));
+        }
+        Ok(derived)
+    }
+
+    pub fn decrypt_aes256_cbc(ciphertext_b64: &str, iv_b64: &str) -> Result<String, String> {
+        let key = derive_vault_key_256()?;
+        let ciphertext = general_purpose::STANDARD
+            .decode(ciphertext_b64.trim())
+            .map_err(|e| format!("Invalid ciphertext base64: {e}"))?;
+        let iv = general_purpose::STANDARD
+            .decode(iv_b64.trim())
+            .map_err(|e| format!("Invalid IV base64: {e}"))?;
+        if iv.len() != AES_BLOCK_IV_LEN {
+            return Err("Invalid AES IV length".to_string());
+        }
+
+        let mut out = vec![0u8; ciphertext.len() + AES_BLOCK_IV_LEN];
+        let mut moved: usize = 0;
+        let status = unsafe {
+            CCCrypt(
+                K_CC_DECRYPT,
+                K_CC_ALGORITHM_AES128,
+                K_CC_OPTION_PKCS7_PADDING,
+                key.as_ptr() as *const c_void,
+                key.len(),
+                iv.as_ptr() as *const c_void,
+                ciphertext.as_ptr() as *const c_void,
+                ciphertext.len(),
+                out.as_mut_ptr() as *mut c_void,
+                out.len(),
+                &mut moved,
+            )
+        };
+        if status != 0 {
+            return Err(format!("AES-256 decryption failed ({status})"));
+        }
+        out.truncate(moved);
+        String::from_utf8(out).map_err(|e| format!("Decrypted key is not valid UTF-8: {e}"))
+    }
+}
+
+#[cfg(any(test, not(target_os = "macos")))]
+mod pure_rust_crypto {
+    use super::{AES_256_KEY_LEN, AES_BLOCK_IV_LEN};
+    use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+    use base64::{Engine as _, engine::general_purpose};
+    use hmac::Hmac;
+    use sha2::Sha256;
+
+    pub fn derive_vault_key_256_for(
+        user: &str,
+        home: &str,
+    ) -> Result<[u8; AES_256_KEY_LEN], String> {
+        let passphrase = format!("elocutio.local.vault.v2::{user}::{home}");
+        let salt = b"app.elocutio.desktop.sqlite3.aes256.salt";
+        let mut derived = [0u8; AES_256_KEY_LEN];
+        pbkdf2::pbkdf2::<Hmac<Sha256>>(passphrase.as_bytes(), salt, 10_000, &mut derived)
+            .map_err(|e| format!("PBKDF2 key derivation failed: {e:?}"))?;
+        Ok(derived)
+    }
+
+    pub fn decrypt_aes256_cbc_with_key(
+        key: &[u8; AES_256_KEY_LEN],
+        ciphertext_b64: &str,
+        iv_b64: &str,
+    ) -> Result<String, String> {
+        let ciphertext = general_purpose::STANDARD
+            .decode(ciphertext_b64.trim())
+            .map_err(|e| format!("Invalid ciphertext base64: {e}"))?;
+        let iv = general_purpose::STANDARD
+            .decode(iv_b64.trim())
+            .map_err(|e| format!("Invalid IV base64: {e}"))?;
+        if iv.len() != AES_BLOCK_IV_LEN {
+            return Err("Invalid AES IV length".to_string());
+        }
+
+        let mut buf = ciphertext;
+        let decryptor = cbc::Decryptor::<aes::Aes256>::new_from_slices(key, &iv)
+            .map_err(|e| format!("Invalid AES-256 key/IV: {e:?}"))?;
+        let plaintext = decryptor
+            .decrypt_padded_mut::<Pkcs7>(&mut buf)
+            .map_err(|e| format!("AES-256 decryption failed: {e:?}"))?;
+        String::from_utf8(plaintext.to_vec())
+            .map_err(|e| format!("Decrypted key is not valid UTF-8: {e}"))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn decrypt_aes256_cbc(ciphertext_b64: &str, iv_b64: &str) -> Result<String, String> {
+        let user = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "elocutio-user".to_string());
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| "default-home".to_string());
+        let key = derive_vault_key_256_for(&user, &home)?;
+        decrypt_aes256_cbc_with_key(&key, ciphertext_b64, iv_b64)
+    }
 }
 
 fn decrypt_aes256_cbc(ciphertext_b64: &str, iv_b64: &str) -> Result<String, String> {
-    let key = derive_vault_key_256()?;
-    let ciphertext = general_purpose::STANDARD
-        .decode(ciphertext_b64.trim())
-        .map_err(|e| format!("Invalid ciphertext base64: {e}"))?;
-    let iv = general_purpose::STANDARD
-        .decode(iv_b64.trim())
-        .map_err(|e| format!("Invalid IV base64: {e}"))?;
-    if iv.len() != AES_BLOCK_IV_LEN {
-        return Err("Invalid AES IV length".to_string());
+    #[cfg(target_os = "macos")]
+    {
+        macos_common_crypto::decrypt_aes256_cbc(ciphertext_b64, iv_b64)
     }
-
-    let mut out = vec![0u8; ciphertext.len() + AES_BLOCK_IV_LEN];
-    let mut moved: usize = 0;
-    let status = unsafe {
-        CCCrypt(
-            K_CC_DECRYPT,
-            K_CC_ALGORITHM_AES128,
-            K_CC_OPTION_PKCS7_PADDING,
-            key.as_ptr() as *const c_void,
-            key.len(),
-            iv.as_ptr() as *const c_void,
-            ciphertext.as_ptr() as *const c_void,
-            ciphertext.len(),
-            out.as_mut_ptr() as *mut c_void,
-            out.len(),
-            &mut moved,
-        )
-    };
-    if status != 0 {
-        return Err(format!("AES-256 decryption failed ({status})"));
+    #[cfg(not(target_os = "macos"))]
+    {
+        pure_rust_crypto::decrypt_aes256_cbc(ciphertext_b64, iv_b64)
     }
-    out.truncate(moved);
-    String::from_utf8(out).map_err(|e| format!("Decrypted key is not valid UTF-8: {e}"))
 }
 
 pub fn mask_key_hint(raw_key: &str) -> String {
@@ -227,7 +283,7 @@ pub fn mask_key_hint(raw_key: &str) -> String {
     }
 }
 
-struct SqliteConn(*mut c_void);
+struct SqliteConn(rusqlite::Connection);
 
 impl SqliteConn {
     fn open(path: &std::path::Path) -> Result<Self, String> {
@@ -235,28 +291,17 @@ impl SqliteConn {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create database folder: {e}"))?;
         }
-        let path_str = path.to_string_lossy();
-        let c_path =
-            CString::new(path_str.as_bytes()).map_err(|e| format!("Invalid database path: {e}"))?;
         // A database file deleted while the app runs needs its schema again.
         let existed = path.exists();
-        let mut db: *mut c_void = ptr::null_mut();
-        let rc = unsafe { sqlite3_open(c_path.as_ptr(), &mut db) };
-        if rc != 0 || db.is_null() {
-            if !db.is_null() {
-                unsafe {
-                    sqlite3_close(db);
-                }
-            }
-            return Err(format!("sqlite3_open failed with code {rc}"));
-        }
-        let conn = Self(db);
+        let raw_conn =
+            rusqlite::Connection::open(path).map_err(|e| format!("sqlite3_open failed: {e}"))?;
         // Several commands and the overlay open the database at once. Without
         // a busy timeout a write that overlaps another fails immediately with
         // SQLITE_BUSY, and most callers here swallow that error.
-        unsafe {
-            sqlite3_busy_timeout(conn.0, 5_000);
-        }
+        raw_conn
+            .busy_timeout(std::time::Duration::from_millis(5_000))
+            .map_err(|e| format!("sqlite3_busy_timeout failed: {e}"))?;
+        let conn = Self(raw_conn);
         conn.exec_batch("PRAGMA synchronous=NORMAL;")?;
 
         // The schema only needs creating once per process, not on every call.
@@ -333,64 +378,41 @@ impl SqliteConn {
     }
 
     fn exec_batch(&self, sql: &str) -> Result<(), String> {
-        let c_sql = CString::new(sql).map_err(|e| format!("Invalid SQL string: {e}"))?;
-        let mut errmsg: *mut c_char = ptr::null_mut();
-        let rc =
-            unsafe { sqlite3_exec(self.0, c_sql.as_ptr(), None, ptr::null_mut(), &mut errmsg) };
-        if rc != 0 {
-            let msg = if !errmsg.is_null() {
-                let s = unsafe { CStr::from_ptr(errmsg).to_string_lossy().into_owned() };
-                unsafe { sqlite3_free(errmsg as *mut c_void) };
-                s
-            } else {
-                format!("SQLite error code {rc}")
-            };
-            return Err(msg);
-        }
-        Ok(())
+        self.0
+            .execute_batch(sql)
+            .map_err(|e| format!("SQLite exec failed: {e}"))
     }
 
     fn query_rows(&self, sql: &str) -> Result<Vec<Vec<String>>, String> {
-        unsafe extern "C" fn collect_rows_cb(
-            arg: *mut c_void,
-            argc: c_int,
-            argv: *mut *mut c_char,
-            _col_names: *mut *mut c_char,
-        ) -> c_int {
-            if argc > 0 && !argv.is_null() {
-                let mut row = Vec::with_capacity(argc as usize);
-                for i in 0..(argc as usize) {
-                    let val_ptr = unsafe { *argv.add(i) };
-                    if !val_ptr.is_null() {
-                        let val = unsafe { CStr::from_ptr(val_ptr).to_string_lossy().into_owned() };
-                        row.push(val);
-                    } else {
-                        row.push(String::new());
-                    }
+        let mut stmt = self
+            .0
+            .prepare(sql)
+            .map_err(|e| format!("SQLite prepare failed: {e}"))?;
+        let col_count = stmt.column_count();
+        let rows = stmt
+            .query_map([], |row| {
+                let mut out = Vec::with_capacity(col_count);
+                for idx in 0..col_count {
+                    let val = match row.get_ref(idx)? {
+                        rusqlite::types::ValueRef::Null => String::new(),
+                        rusqlite::types::ValueRef::Integer(i) => i.to_string(),
+                        rusqlite::types::ValueRef::Real(f) => f.to_string(),
+                        rusqlite::types::ValueRef::Text(bytes) => {
+                            String::from_utf8_lossy(bytes).into_owned()
+                        }
+                        rusqlite::types::ValueRef::Blob(bytes) => {
+                            String::from_utf8_lossy(bytes).into_owned()
+                        }
+                    };
+                    out.push(val);
                 }
-                let out = unsafe { &mut *(arg as *mut Vec<Vec<String>>) };
-                out.push(row);
-            }
-            0
-        }
+                Ok(out)
+            })
+            .map_err(|e| format!("SQLite query failed: {e}"))?;
 
-        let mut results: Vec<Vec<String>> = Vec::new();
-        let c_sql = CString::new(sql).map_err(|e| format!("Invalid SQL string: {e}"))?;
-        let mut errmsg: *mut c_char = ptr::null_mut();
-        let rc = unsafe {
-            sqlite3_exec(
-                self.0,
-                c_sql.as_ptr(),
-                Some(collect_rows_cb),
-                (&mut results as *mut Vec<Vec<String>>) as *mut c_void,
-                &mut errmsg,
-            )
-        };
-        if rc != 0 {
-            if !errmsg.is_null() {
-                unsafe { sqlite3_free(errmsg as *mut c_void) };
-            }
-            return Err(format!("SQLite query failed with code {rc}"));
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row.map_err(|e| format!("SQLite row failed: {e}"))?);
         }
         Ok(results)
     }
@@ -407,16 +429,6 @@ impl SqliteConn {
                 }
             })
             .collect())
-    }
-}
-
-impl Drop for SqliteConn {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                sqlite3_close(self.0);
-            }
-        }
     }
 }
 
@@ -1044,4 +1056,58 @@ pub fn get_writing_analytics(config: &Config) -> Result<WritingAnalyticsSnapshot
         daily_activity,
         top_transformations,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+    use base64::{Engine as _, engine::general_purpose};
+
+    #[test]
+    fn bundled_sqlite_round_trips_rows() {
+        let dir = std::env::temp_dir().join(format!("elocutio-db-test-{}", std::process::id()));
+        let path = dir.join("test.sqlite3");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let conn = SqliteConn::open(&path).expect("open sqlite db");
+        conn.exec_batch(
+            "INSERT OR REPLACE INTO personal_dictionary (word, source, added_at) VALUES ('elocutio', 'user', 1);",
+        )
+        .expect("insert word");
+
+        let words = conn
+            .query_single_column("SELECT word FROM personal_dictionary;")
+            .expect("query words");
+        assert_eq!(words, vec!["elocutio".to_string()]);
+
+        let counts = conn
+            .query_rows("SELECT COUNT(*), NULL FROM personal_dictionary;")
+            .expect("query counts");
+        assert_eq!(counts, vec![vec!["1".to_string(), String::new()]]);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pure_rust_aes256_cbc_decrypts_pbkdf2_payload() {
+        let key =
+            pure_rust_crypto::derive_vault_key_256_for("alice", "/home/alice").expect("derive key");
+        let iv = [0x11u8; AES_BLOCK_IV_LEN];
+        let secret = b"sk-or-v1-test-key";
+        let mut buf = vec![0u8; secret.len() + AES_BLOCK_IV_LEN];
+        buf[..secret.len()].copy_from_slice(secret);
+
+        let encrypted = cbc::Encryptor::<aes::Aes256>::new_from_slices(&key, &iv)
+            .expect("encryptor")
+            .encrypt_padded_mut::<Pkcs7>(&mut buf, secret.len())
+            .expect("encrypt");
+
+        let ct_b64 = general_purpose::STANDARD.encode(encrypted);
+        let iv_b64 = general_purpose::STANDARD.encode(iv);
+        let decrypted =
+            pure_rust_crypto::decrypt_aes256_cbc_with_key(&key, &ct_b64, &iv_b64).expect("decrypt");
+        assert_eq!(decrypted, "sk-or-v1-test-key");
+    }
 }

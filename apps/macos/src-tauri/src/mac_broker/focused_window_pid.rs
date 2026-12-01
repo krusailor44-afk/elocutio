@@ -87,7 +87,7 @@ fn frontmost_application_pid() -> Option<pid_t> {
 /// Only when the user is actively focused in the `Elocutio — Writing Studio & Settings` window
 /// (`label = "settings"`) should the system-wide overlay hide.
 pub fn focused_text_pid() -> Result<pid_t, Box<dyn StdError>> {
-    if crate::elo_overlay::is_studio_window_focused() {
+    if elocutio_desktop::elo_overlay::is_studio_window_focused() {
         return Err("Elocutio Studio window is focused".into());
     }
     let pid = focused_window_pid()?;

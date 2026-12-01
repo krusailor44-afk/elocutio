@@ -67,7 +67,7 @@ struct EloAppleFM {
 "#;
 
 fn helper_binary_path() -> Option<PathBuf> {
-    crate::config::Config::folder_path().map(|dir| dir.join("bin").join("elo-apple-fm"))
+    elocutio_desktop::config::Config::folder_path().map(|dir| dir.join("bin").join("elo-apple-fm"))
 }
 
 /// Compiles the Swift helper on first use.

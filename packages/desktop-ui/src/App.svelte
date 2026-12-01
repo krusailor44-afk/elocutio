@@ -2,6 +2,16 @@
   import { onMount, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
+  import { platform } from "@tauri-apps/plugin-os";
+
+  const currentPlatform = (() => {
+    try {
+      return platform();
+    } catch {
+      return "macos";
+    }
+  })();
+  const isWindows = currentPlatform === "windows";
 
   // ---------------------------------------------------------------------------
   // Shared Types
@@ -184,15 +194,19 @@
       defaultModel: "llama3.3:70b",
       requiresKey: true,
     },
-    {
-      id: "apple_foundation",
-      name: "Apple Foundation",
-      tag: "macOS · On-Device",
-      kind: "open_ai_compatible",
-      baseUrl: "http://127.0.0.1:11535/v1",
-      defaultModel: "apple/foundation-on-device",
-      requiresKey: false,
-    },
+    ...(isWindows
+      ? []
+      : [
+          {
+            id: "apple_foundation",
+            name: "Apple Foundation",
+            tag: "macOS · On-Device",
+            kind: "open_ai_compatible" as const,
+            baseUrl: "http://127.0.0.1:11535/v1",
+            defaultModel: "apple/foundation-on-device",
+            requiresKey: false,
+          },
+        ]),
     {
       id: "openai",
       name: "OpenAI",
@@ -4611,8 +4625,8 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
                   </div>
                   <h2 class="settings-folio-title">Where “elo” Writes With You</h2>
                   <p>
-                    Choose which macOS applications display inline underlines and the floating “elo”
-                    companion mark.
+                    Choose which {isWindows ? "Windows" : "macOS"} applications display inline underlines
+                    and the floating “elo” companion mark.
                   </p>
                 </div>
                 <label class="toggle-switch-label">
@@ -4647,8 +4661,9 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
                       />
                     </svg>
                     <span>
-                      macOS Accessibility access is needed to read and replace text in external
-                      apps.
+                      {isWindows
+                        ? "Windows UI Automation access is needed to read and replace text in external apps."
+                        : "macOS Accessibility access is needed to read and replace text in external apps."}
                     </span>
                   </div>
                   <div class="ax-strip-actions">

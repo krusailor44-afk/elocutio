@@ -16,5 +16,10 @@
     "noFallthroughCasesInSwitch": true,
     "types": ["svelte"]
   },
-  "include": ["src/**/*.ts", "src/**/*.svelte"]
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.svelte",
+    "../../packages/desktop-ui/src/**/*.ts",
+    "../../packages/desktop-ui/src/**/*.svelte"
+  ]
 }

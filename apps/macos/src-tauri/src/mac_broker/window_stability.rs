@@ -8,7 +8,7 @@ use core_graphics::window::{
 };
 use std::time::{Duration, Instant};
 
-use crate::rect::Rect;
+use elocutio_desktop::rect::Rect;
 
 use super::core_foundation_utilities::{
     WindowInfo, dictionary_dictionary, dictionary_f64, dictionary_i64,

@@ -15,8 +15,8 @@ use crate::llm_cache::{CachedAnalysis, CachedSuggestion, text_hash};
 
 /// The shortest gap between two analyses of the same text.
 const MIN_ANALYSIS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1_200);
-use crate::os_broker::{FocusedText, OsBroker};
-use crate::{PlatformBroker, llm_cache, main_thread, openrouter, rewrite, usage};
+use crate::os_broker::{DynBroker, FocusedText};
+use crate::{llm_cache, main_thread, openrouter, rewrite, usage};
 
 pub async fn analyze_focused_field(app: &AppHandle) -> Result<String, String> {
     analyze_focused_field_with(app, None).await
@@ -37,7 +37,7 @@ pub fn current_focused_text(app: &AppHandle) -> Result<Option<FocusedText>, Stri
         return Ok(None);
     }
     main_thread::run(app, |app| {
-        let state = app.state::<RwLock<PlatformBroker>>();
+        let state = app.state::<RwLock<DynBroker>>();
         let mut broker = state
             .write()
             .map_err(|error| format!("Could not lock the platform broker: {error}"))?;

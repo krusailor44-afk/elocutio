@@ -49,6 +49,8 @@ pub fn set_up_tray_menu(app: &AppHandle) -> tauri::Result<()> {
 
     let initial_is_running = highlighter_service.is_running();
 
+    // Keep `icon_as_template` until apps/macos/src-tauri/Cargo.lock updates past tauri 2.11.5.
+    #[allow(deprecated)]
     let tray_icon = TrayIconBuilder::new()
         .icon(menu_bar_icon(initial_is_running)?)
         .icon_as_template(true)
@@ -113,6 +115,7 @@ pub fn set_up_tray_menu(app: &AppHandle) -> tauri::Result<()> {
 
             match tray_icon.set_icon(Some(new_icon)) {
                 Ok(()) => {
+                    #[allow(deprecated)]
                     let _ = tray_icon.set_icon_as_template(true);
                     shown_is_running = is_running;
                 }
@@ -126,7 +129,7 @@ pub fn set_up_tray_menu(app: &AppHandle) -> tauri::Result<()> {
 }
 
 pub fn menu_bar_icon(is_running: bool) -> tauri::Result<Image<'static>> {
-    let icon = Image::from_bytes(include_bytes!("../icons/menu-bar-icon.png"))?;
+    let icon = Image::from_bytes(include_bytes!("../assets/menu-bar-icon.png"))?;
     let width = icon.width();
     let height = icon.height();
     let mut rgba = icon.rgba().to_vec();

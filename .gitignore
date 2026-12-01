@@ -9,6 +9,7 @@
 # Rust
 target/
 **/*.rs.bk
+crates/elocutio-desktop/Cargo.lock
 
 # Node / web
 node_modules/

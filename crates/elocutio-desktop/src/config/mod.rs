@@ -1,7 +1,6 @@
 mod error;
 mod integration;
 
-use crate::{PlatformBroker, os_broker::OsBroker};
 pub use error::Error;
 use harper_core::{
     Dialect, IgnoredLints,
@@ -233,7 +232,7 @@ impl Config {
         {
             return integration.enabled;
         }
-        if !self.auto_enable_new_apps || PlatformBroker::is_elocutio(bundle_id) {
+        if !self.auto_enable_new_apps || crate::is_elocutio_app(bundle_id) {
             return false;
         }
         self.add_integration(bundle_id.to_owned());
@@ -428,7 +427,7 @@ impl Config {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn folder_path() -> Option<PathBuf> {
+    pub fn folder_path() -> Option<PathBuf> {
         dirs::config_dir().map(|path| path.join("elocutio"))
     }
 

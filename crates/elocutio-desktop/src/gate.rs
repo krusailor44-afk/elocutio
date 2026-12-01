@@ -257,7 +257,7 @@ pub fn run_m1_gate() -> GateReport {
 /// The old check was `AXValue.contains(replacement)`, which accepted a paste
 /// that landed the wrong text. This looks for the structural form.
 fn read_back_is_structural() -> bool {
-    let source = include_str!("mac_broker/mod.rs");
+    let source = include_str!("os_broker.rs");
     source.contains("verify_paste_result")
 }
 

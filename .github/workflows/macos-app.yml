@@ -16,6 +16,7 @@ on:
     paths:
       - "apps/macos/**"
       - "crates/**"
+      - "packages/desktop-ui/**"
       - "vendor/harper/**"
       - ".github/workflows/macos-app.yml"
       - "rust-toolchain.toml"
@@ -58,13 +59,21 @@ jobs:
       - name: Frontend build
         run: pnpm --filter @elocutio/macos build
       - name: Rust format
-        run: cargo fmt --manifest-path apps/macos/src-tauri/Cargo.toml -- --check
+        run: |
+          cargo fmt --manifest-path crates/elocutio-desktop/Cargo.toml -- --check
+          cargo fmt --manifest-path apps/macos/src-tauri/Cargo.toml -- --check
       - name: Rust clippy
-        run: cargo clippy --manifest-path apps/macos/src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: |
+          cargo clippy --manifest-path crates/elocutio-desktop/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path apps/macos/src-tauri/Cargo.toml --all-targets -- -D warnings
       - name: Rust check
-        run: cargo check --manifest-path apps/macos/src-tauri/Cargo.toml
+        run: |
+          cargo check --manifest-path crates/elocutio-desktop/Cargo.toml
+          cargo check --manifest-path apps/macos/src-tauri/Cargo.toml
       - name: Rust tests
-        run: cargo test --manifest-path apps/macos/src-tauri/Cargo.toml
+        run: |
+          cargo test --manifest-path crates/elocutio-desktop/Cargo.toml
+          cargo test --manifest-path apps/macos/src-tauri/Cargo.toml
       - name: Build the app bundle
         # The bundle config, icons, Info.plist, and bundle identifier are only
         # exercised by a real `tauri build`. Without this step a broken
