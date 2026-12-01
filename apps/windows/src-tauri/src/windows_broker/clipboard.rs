@@ -64,6 +64,7 @@ const MONITOR_OPT_OUT_FORMAT: &str = "ExcludeClipboardContentFromMonitorProcessi
 /// Saved formats from the Windows clipboard before a transient rewrite paste.
 pub struct ClipboardSnapshot {
     items: Vec<(u32, Vec<u8>)>,
+    exclusion_markers: Vec<(u32, Vec<u8>)>,
     unsupported_formats: Vec<String>,
     transient_sequence_number: u32,
 }
@@ -169,6 +170,20 @@ fn is_transient_exclusion_format_name(name: &str) -> bool {
     name == HISTORY_OPT_OUT_FORMAT || name == CLOUD_OPT_OUT_FORMAT || name == MONITOR_OPT_OUT_FORMAT
 }
 
+fn store_snapshot_format(
+    format: u32,
+    name: &str,
+    bytes: Vec<u8>,
+    items: &mut Vec<(u32, Vec<u8>)>,
+    exclusion_markers: &mut Vec<(u32, Vec<u8>)>,
+) {
+    if is_transient_exclusion_format_name(name) {
+        exclusion_markers.push((format, bytes));
+    } else {
+        items.push((format, bytes));
+    }
+}
+
 fn format_name(format: u32) -> String {
     if let Some(standard) = standard_format_label(format) {
         return standard.to_string();
@@ -235,7 +250,9 @@ fn register_format(name: &str) -> Option<u32> {
 /// and returns a snapshot for `restore`.
 pub fn write_transient(text: &str) -> Result<ClipboardSnapshot, String> {
     let mut items = Vec::new();
+    let mut exclusion_markers = Vec::new();
     let mut unsupported_formats = Vec::new();
+    let mut marker_capture_failed = false;
 
     {
         let _guard = ClipboardOpenGuard::acquire()?;
@@ -243,10 +260,30 @@ pub fn write_transient(text: &str) -> Result<ClipboardSnapshot, String> {
         let mut format = unsafe { EnumClipboardFormats(0) };
         while format != 0 {
             let name = format_name(format);
-            if !is_transient_exclusion_format_name(&name) {
+            if is_transient_exclusion_format_name(&name) {
+                match read_clipboard_bytes(format) {
+                    Some(bytes) => store_snapshot_format(
+                        format,
+                        &name,
+                        bytes,
+                        &mut items,
+                        &mut exclusion_markers,
+                    ),
+                    None => {
+                        marker_capture_failed = true;
+                        unsupported_formats.push(name);
+                    }
+                }
+            } else {
                 if is_hglobal_clipboard_format(format) {
                     match read_clipboard_bytes(format) {
-                        Some(bytes) => items.push((format, bytes)),
+                        Some(bytes) => store_snapshot_format(
+                            format,
+                            &name,
+                            bytes,
+                            &mut items,
+                            &mut exclusion_markers,
+                        ),
                         None => unsupported_formats.push(name),
                     }
                 } else {
@@ -254,6 +291,14 @@ pub fn write_transient(text: &str) -> Result<ClipboardSnapshot, String> {
                 }
             }
             format = unsafe { EnumClipboardFormats(format) };
+        }
+
+        // Never drop a source app's privacy markers. If one is present but cannot be
+        // captured, leave the original clipboard untouched and abort the rewrite.
+        if marker_capture_failed {
+            return Err(
+                "Could not preserve clipboard privacy markers; rewrite aborted safely.".to_string(),
+            );
         }
 
         unsafe { EmptyClipboard() }
@@ -277,6 +322,7 @@ pub fn write_transient(text: &str) -> Result<ClipboardSnapshot, String> {
 
     Ok(ClipboardSnapshot {
         items,
+        exclusion_markers,
         unsupported_formats,
         transient_sequence_number,
     })
@@ -303,6 +349,12 @@ pub fn restore(snapshot: ClipboardSnapshot) {
     for (format, bytes) in snapshot.items {
         if let Err(error) = write_bytes_to_clipboard(format, &bytes) {
             eprintln!("Clipboard restore warning for format {format}: {error}");
+        }
+    }
+    // Restore source privacy markers last, after the ordinary clipboard data formats.
+    for (format, bytes) in snapshot.exclusion_markers {
+        if let Err(error) = write_bytes_to_clipboard(format, &bytes) {
+            eprintln!("Clipboard privacy marker restore warning for format {format}: {error}");
         }
     }
 }
@@ -396,8 +448,9 @@ fn send_ctrl_chord(key: VIRTUAL_KEY, label: &str) -> Result<(), String> {
 mod tests {
     use super::{
         CF_BITMAP_ID, CF_DIB_ID, CF_ENHMETAFILE_ID, CF_HDROP_ID, CF_METAFILEPICT_ID, CF_PALETTE_ID,
-        CF_TEXT_ID, encode_utf16_nul_bytes, is_hglobal_clipboard_format,
+        CF_TEXT_ID, HISTORY_OPT_OUT_FORMAT, encode_utf16_nul_bytes, is_hglobal_clipboard_format,
         is_transient_exclusion_format_name, should_restore_clipboard, standard_format_label,
+        store_snapshot_format,
     };
 
     #[test]
@@ -447,5 +500,21 @@ mod tests {
             "ExcludeClipboardContentFromMonitorProcessing"
         ));
         assert!(!is_transient_exclusion_format_name("HTML Format"));
+    }
+
+    #[test]
+    fn snapshots_privacy_markers_separately_from_clipboard_data() {
+        let mut items = Vec::new();
+        let mut markers = Vec::new();
+        store_snapshot_format(13, "CF_UNICODETEXT", vec![1, 2], &mut items, &mut markers);
+        store_snapshot_format(
+            0xC001,
+            HISTORY_OPT_OUT_FORMAT,
+            0u32.to_le_bytes().to_vec(),
+            &mut items,
+            &mut markers,
+        );
+        assert_eq!(items, vec![(13, vec![1, 2])]);
+        assert_eq!(markers, vec![(0xC001, 0u32.to_le_bytes().to_vec())]);
     }
 }
