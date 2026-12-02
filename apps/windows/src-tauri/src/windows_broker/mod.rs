@@ -1,19 +1,22 @@
-use crate::windows_broker::automation_service::AutomationService;
+use std::ffi::{OsString, c_void};
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use std::{collections::BTreeMap, mem::size_of};
+
 use cached::cached;
 use egui::Pos2;
 use elocutio_desktop::{
-    os_broker::{AccessibilityPermissionStatus, AppSearchResult, OsBroker},
-    rect::ActionableLint,
+    os_broker::{
+        AccessibilityPermissionStatus, AppSearchResult, FieldSelection, FocusedText, OsBroker,
+        SpanEdit, apply_char_span_to_text, char_span_to_utf16, texts_match_normalized,
+        verify_paste_result,
+    },
+    rect::{ActionableLint, Rect},
 };
-use harper_core::linting::Lint;
-use std::ffi::{OsString, c_void};
-use std::os::windows::ffi::OsStringExt;
-use std::process::Command;
-use std::{
-    collections::BTreeMap,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use harper_core::linting::{Lint, Suggestion};
 use windows::Win32::Foundation::{CloseHandle, HWND, POINT};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::System::Threading::{
@@ -27,7 +30,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PWSTR, Result as WindowsResult};
 use wintheon::file::{IconSize, Priority};
 use wintheon::gather::Gatherer;
+
 mod automation_service;
+mod clipboard;
+
+use automation_service::{
+    AutomationService, FieldSnapshotOutcome, SpanSelectOutcome, SpanSelectRequest,
+    ValueWriteOutcome,
+};
+
+const MAX_AUTO_LINT_BYTES: usize = 16_000;
+const PASTE_READBACK_POLLS: usize = 6;
+const PASTE_READBACK_INTERVAL: Duration = Duration::from_millis(30);
 
 /// The cursor position in logical pixels, or `None` when Windows will not report it (for
 /// example on the secure desktop).
@@ -47,6 +61,13 @@ pub fn cursor_position_now() -> Option<Pos2> {
 pub struct WindowsBroker {
     service: Arc<Mutex<AutomationService>>,
     is_integration_enabled: Box<dyn FnMut(&str) -> bool + Send + Sync>,
+    detected_tone: Option<String>,
+    has_active_field: bool,
+    active_field_rect: Option<Rect>,
+    active_field_text: Option<String>,
+    active_selection: Option<FieldSelection>,
+    last_focused_pid: Option<i32>,
+    last_focused_bundle_id: Option<String>,
 }
 
 impl WindowsBroker {
@@ -56,6 +77,13 @@ impl WindowsBroker {
         Self {
             service: Arc::new(Mutex::new(AutomationService::create_and_start())),
             is_integration_enabled: Box::new(is_integration_enabled),
+            detected_tone: None,
+            has_active_field: false,
+            active_field_rect: None,
+            active_field_text: None,
+            active_selection: None,
+            last_focused_pid: None,
+            last_focused_bundle_id: None,
         }
     }
 
@@ -65,13 +93,31 @@ impl WindowsBroker {
         Ok(())
     }
 
-    pub fn should_lint_focused_window(&mut self) -> Option<bool> {
-        let mut service = self.service.lock().ok()?;
-        let focused_window = service.resolve_focused_window()?;
-        let path = get_window_path(focused_window).ok()?;
-        drop(service);
+    fn clear_active_field_state(&mut self) {
+        self.has_active_field = false;
+        self.active_field_rect = None;
+        self.active_field_text = None;
+        self.active_selection = None;
+        self.detected_tone = None;
+    }
 
-        if !(self.is_integration_enabled)(&path.to_string_lossy()) {
+    fn lock_service(&self) -> std::sync::MutexGuard<'_, AutomationService> {
+        self.service
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn should_lint_focused_window(&mut self) -> Option<bool> {
+        let focused_window = self.lock_service().resolve_focused_window()?;
+        let path = get_window_path(focused_window).ok()?;
+        let bundle_id = path.to_string_lossy().into_owned();
+        if Self::is_elocutio(&bundle_id) {
+            return Some(false);
+        }
+
+        self.last_focused_bundle_id = Some(bundle_id.clone());
+
+        if !(self.is_integration_enabled)(&bundle_id) {
             return Some(false);
         }
 
@@ -107,20 +153,55 @@ impl OsBroker for WindowsBroker {
     ) -> Option<Vec<ActionableLint>> {
         match self.should_lint_focused_window() {
             Some(true) => {}
-            Some(false) => return Some(Vec::new()),
+            Some(false) => {
+                self.clear_active_field_state();
+                return Some(Vec::new());
+            }
             None => return None,
         }
 
-        let text = self.service.lock().ok()?.get_text()?;
-        if text.len() > 16_000 {
+        let field_outcome = self.lock_service().get_field_snapshot();
+        let snapshot = match field_outcome {
+            FieldSnapshotOutcome::Found(snapshot) => snapshot,
+            FieldSnapshotOutcome::Sensitive | FieldSnapshotOutcome::None => {
+                self.clear_active_field_state();
+                return Some(Vec::new());
+            }
+        };
+
+        if snapshot.is_readonly {
+            self.clear_active_field_state();
+            return Some(Vec::new());
+        }
+
+        self.last_focused_pid = (snapshot.pid > 0).then_some(snapshot.pid);
+        self.has_active_field = true;
+        self.active_field_rect = snapshot.field_rect;
+        self.active_field_text = (!snapshot.text.is_empty()).then_some(snapshot.text.clone());
+        self.active_selection = snapshot.selection.as_ref().and_then(|sel| {
+            let rect = sel.rect.or(snapshot.field_rect)?;
+            Some(FieldSelection {
+                char_start: sel.char_start,
+                char_end: sel.char_end,
+                text: sel.text.clone(),
+                rect,
+            })
+        });
+        self.detected_tone = (!snapshot.text.trim().is_empty()).then(|| {
+            elocutio_analysis::detect_tone(&snapshot.text)
+                .tone
+                .label()
+                .to_string()
+        });
+
+        let text = snapshot.text;
+        if text.is_empty() || text.len() > MAX_AUTO_LINT_BYTES {
             return Some(Vec::new());
         }
 
         let lints = lint_text(&text);
         let rects = self
-            .service
-            .lock()
-            .ok()?
+            .lock_service()
             .get_bounding_boxes(&text, lints.values().flatten().map(|lint| lint.span))?;
 
         Some(
@@ -136,25 +217,210 @@ impl OsBroker for WindowsBroker {
                     rects.into_iter().map(move |rect| {
                         let service = service.clone();
                         let suggestion_text = text.clone();
-                        let suggestion_span = lint.span;
+                        let suggestion_lint = lint.clone();
+                        let rule_name = lint_id.clone();
                         ActionableLint::new(
                             rect,
                             lint_id.clone(),
                             lint.clone(),
                             text.clone(),
                             move |suggestion| {
-                                // A poisoned lock only means an earlier job panicked; the
-                                // service itself is still usable.
-                                service
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .apply_suggestion(suggestion_text, suggestion_span, suggestion);
+                                let source_chars: Vec<char> = suggestion_text.chars().collect();
+                                let span_start = suggestion_lint.span.start.min(source_chars.len());
+                                let span_end = suggestion_lint
+                                    .span
+                                    .end
+                                    .min(source_chars.len())
+                                    .max(span_start);
+                                let original: String =
+                                    source_chars[span_start..span_end].iter().collect();
+                                let (replacement, voice_replacement) =
+                                    suggestion_replacement(&original, &suggestion);
+                                let edit = SpanEdit {
+                                    start: span_start,
+                                    end: span_end,
+                                    text: replacement,
+                                    voice_replacement,
+                                    category: format!("{:?}", suggestion_lint.lint_kind),
+                                    rule_name: &rule_name,
+                                };
+                                if let Err(error) =
+                                    apply_span_on_service(&service, &suggestion_text, edit)
+                                {
+                                    eprintln!("Unable to apply Windows suggestion: {error}");
+                                }
                             },
                         )
                     })
                 })
                 .collect(),
         )
+    }
+
+    fn selected_text(&mut self) -> Result<Option<String>, String> {
+        match self.lock_service().get_field_snapshot() {
+            FieldSnapshotOutcome::Found(snapshot) => Ok(snapshot
+                .selection
+                .map(|sel| sel.text)
+                .filter(|s| !s.is_empty())),
+            FieldSnapshotOutcome::Sensitive => {
+                Err("Refusing to read a password or protected text field.".to_string())
+            }
+            FieldSnapshotOutcome::None => Ok(None),
+        }
+    }
+
+    fn replace_selection_via_paste(&mut self, replacement: &str) -> Result<bool, String> {
+        let snapshot = match self.lock_service().get_field_snapshot() {
+            FieldSnapshotOutcome::Found(snapshot) => snapshot,
+            FieldSnapshotOutcome::Sensitive => {
+                return Err("Refusing to modify a password or protected text field.".to_string());
+            }
+            FieldSnapshotOutcome::None => {
+                return Err("Select some text in the target app first.".to_string());
+            }
+        };
+
+        if snapshot.is_readonly {
+            return Err("The focused text field is read-only.".to_string());
+        }
+
+        let Some(selection) = snapshot.selection else {
+            return Err("Select some text in the target app first.".to_string());
+        };
+        if selection.text.is_empty() {
+            return Err("Select some text in the target app first.".to_string());
+        }
+
+        if !clipboard::activate_window(snapshot.window) {
+            return Err(
+                "Could not bring the target app to the front, so nothing was pasted.".to_string(),
+            );
+        }
+
+        let selected_range = (selection.utf16_start >= 0 && selection.utf16_len >= 0)
+            .then_some((selection.utf16_start, selection.utf16_len));
+
+        let clip_snapshot = clipboard::write_transient(replacement)?;
+        let paste_res = clipboard::send_ctrl_v();
+
+        let mut verified = false;
+        if paste_res.is_ok() {
+            for _ in 0..PASTE_READBACK_POLLS {
+                std::thread::sleep(PASTE_READBACK_INTERVAL);
+                if let Ok(Some((_, _, after))) = self.lock_service().get_text_checked()
+                    && verify_paste_result(
+                        &snapshot.text,
+                        &selection.text,
+                        selected_range,
+                        replacement,
+                        &after,
+                    )
+                {
+                    verified = true;
+                    break;
+                }
+            }
+        }
+
+        if !clip_snapshot.is_lossless() {
+            eprintln!(
+                "Clipboard restore was incomplete; these types could not be preserved: {}",
+                clip_snapshot.unsupported_types().join(", ")
+            );
+        }
+        clipboard::restore(clip_snapshot);
+
+        paste_res?;
+        Ok(verified)
+    }
+
+    fn focused_text(&mut self) -> Result<Option<FocusedText>, String> {
+        let Some((window, pid, text)) = self.lock_service().get_text_checked()? else {
+            return Ok(None);
+        };
+        let path = get_window_path(window)
+            .map_err(|error| format!("Could not identify the focused app path: {error}"))?;
+        let bundle_id = path.to_string_lossy().into_owned();
+        if Self::is_elocutio(&bundle_id) {
+            return Ok(None);
+        }
+        if text.is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(FocusedText {
+            pid,
+            bundle_id,
+            text,
+        }))
+    }
+
+    fn detected_tone(&self) -> Option<String> {
+        self.detected_tone.clone()
+    }
+
+    fn has_active_field(&self) -> bool {
+        self.has_active_field
+    }
+
+    fn active_field_rect(&self) -> Option<Rect> {
+        self.active_field_rect
+    }
+
+    fn focused_bundle_id(&mut self) -> Result<Option<String>, String> {
+        let window = {
+            let mut service = self.lock_service();
+            service
+                .resolve_focused_window()
+                .or_else(|| service.last_focused_window())
+        };
+        if let Some(window) = window
+            && let Ok(path) = get_window_path(window)
+        {
+            let bundle_id = path.to_string_lossy().into_owned();
+            if !Self::is_elocutio(&bundle_id) {
+                self.last_focused_bundle_id = Some(bundle_id.clone());
+            }
+            return Ok(Some(bundle_id));
+        }
+        Ok(self.last_focused_bundle_id.clone())
+    }
+
+    fn replace_focused_text(&mut self, text: &str) -> Result<bool, String> {
+        replace_entire_field_on_service(&self.service, text, false)
+    }
+
+    fn replace_target_text(&mut self, new_text: &str) -> Result<bool, String> {
+        replace_entire_field_on_service(&self.service, new_text, true)
+    }
+
+    fn focused_app_display_name(&self) -> Option<String> {
+        let bundle_id = self.last_focused_bundle_id.as_deref()?;
+        if let Some(entry) = look_up_application(bundle_id) {
+            return Some(entry.display_name);
+        }
+        display_name_from_exe_path(Path::new(bundle_id))
+    }
+
+    fn active_field_text(&self) -> Option<String> {
+        self.active_field_text.clone()
+    }
+
+    fn active_selection(&self) -> Option<FieldSelection> {
+        self.active_selection.clone()
+    }
+
+    fn focused_pid(&self) -> Option<i32> {
+        self.last_focused_pid
+    }
+
+    fn records_accepted_edit_on_apply(&self) -> bool {
+        true
+    }
+
+    fn replace_target_span(&mut self, source_text: &str, edit: SpanEdit<'_>) -> Result<(), String> {
+        apply_span_on_service(&self.service, source_text, edit)
     }
 
     fn cursor_position(&self) -> Option<Pos2> {
@@ -173,8 +439,7 @@ impl OsBroker for WindowsBroker {
         if let Some(entry) = look_up_application(bundle_id) {
             return entry.display_name;
         }
-
-        bundle_id.to_string()
+        display_name_from_exe_path(Path::new(bundle_id)).unwrap_or_else(|| bundle_id.to_string())
     }
 
     fn application_icon_png(&self, bundle_id: &str) -> Result<Vec<u8>, String> {
@@ -226,6 +491,281 @@ impl OsBroker for WindowsBroker {
     }
 }
 
+fn lock_automation(
+    service: &Arc<Mutex<AutomationService>>,
+) -> std::sync::MutexGuard<'_, AutomationService> {
+    service
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn paste_full_field_fallback(
+    service: &Arc<Mutex<AutomationService>>,
+    window: isize,
+    new_text: &str,
+) -> Result<bool, String> {
+    if !clipboard::activate_window(window) {
+        return Err(
+            "Could not bring the target app to the front, so nothing was pasted.".to_string(),
+        );
+    }
+
+    let snapshot = clipboard::write_transient(new_text)?;
+    let input_result = (|| -> Result<(), String> {
+        clipboard::send_ctrl_a()?;
+        std::thread::sleep(Duration::from_millis(40));
+        clipboard::send_ctrl_v()
+    })();
+
+    let mut verified = false;
+    if input_result.is_ok() {
+        for _ in 0..PASTE_READBACK_POLLS {
+            std::thread::sleep(PASTE_READBACK_INTERVAL);
+            if let Ok(Some((_, _, after))) = lock_automation(service).get_text_checked()
+                && texts_match_normalized(new_text, &after)
+            {
+                verified = true;
+                break;
+            }
+        }
+    }
+
+    if !snapshot.is_lossless() {
+        eprintln!(
+            "Clipboard restore was incomplete; these types could not be preserved: {}",
+            snapshot.unsupported_types().join(", ")
+        );
+    }
+    clipboard::restore(snapshot);
+
+    input_result?;
+    Ok(verified)
+}
+
+fn replace_entire_field_on_service(
+    service: &Arc<Mutex<AutomationService>>,
+    new_text: &str,
+    record_undo: bool,
+) -> Result<bool, String> {
+    let snapshot = match lock_automation(service).get_field_snapshot() {
+        FieldSnapshotOutcome::Found(snapshot) => snapshot,
+        FieldSnapshotOutcome::Sensitive => {
+            return Err("Refusing to modify a password or protected text field.".to_string());
+        }
+        FieldSnapshotOutcome::None => {
+            return Err("No active editable text field found.".to_string());
+        }
+    };
+
+    if snapshot.is_readonly {
+        return Err("The focused text field is read-only.".to_string());
+    }
+
+    let outcome = lock_automation(service).set_value_with_readback(snapshot.window, None, new_text);
+    let applied = match outcome {
+        ValueWriteOutcome::Sensitive => {
+            return Err("Refusing to modify a password or protected text field.".to_string());
+        }
+        ValueWriteOutcome::Applied => true,
+        ValueWriteOutcome::FallbackNeeded | ValueWriteOutcome::StaleText => {
+            paste_full_field_fallback(service, snapshot.window, new_text)?
+        }
+    };
+
+    if applied && record_undo && snapshot.pid > 0 && !snapshot.text.is_empty() {
+        let _ = elocutio_desktop::undo::record(snapshot.pid, &snapshot.text, new_text);
+    }
+
+    Ok(applied)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpanWriteStrategy {
+    FullFieldValuePattern,
+    SpanSelectAndPaste,
+}
+
+fn choose_span_write_strategy(
+    supports_text_pattern: bool,
+    is_document_control: bool,
+    is_word_document: bool,
+) -> SpanWriteStrategy {
+    if supports_text_pattern || is_document_control || is_word_document {
+        SpanWriteStrategy::SpanSelectAndPaste
+    } else {
+        SpanWriteStrategy::FullFieldValuePattern
+    }
+}
+
+fn apply_span_on_service(
+    service: &Arc<Mutex<AutomationService>>,
+    source_text: &str,
+    edit: SpanEdit<'_>,
+) -> Result<(), String> {
+    let snapshot = match lock_automation(service).get_field_snapshot() {
+        FieldSnapshotOutcome::Found(snapshot) => snapshot,
+        FieldSnapshotOutcome::Sensitive => {
+            return Err("Refusing to modify a password or protected text field.".to_string());
+        }
+        FieldSnapshotOutcome::None => {
+            return Err("No active editable text field found.".to_string());
+        }
+    };
+
+    if snapshot.is_readonly {
+        return Err("The focused text field is read-only.".to_string());
+    }
+
+    let Some((updated, original, live_start, live_end)) = apply_char_span_to_text(
+        source_text,
+        &snapshot.text,
+        edit.start,
+        edit.end,
+        &edit.text,
+    ) else {
+        elocutio_desktop::elo_overlay::request_refresh();
+        return Err("The text changed before the edit could be applied.".to_string());
+    };
+
+    let live_chars: Vec<char> = snapshot.text.chars().collect();
+    let (utf16_start, utf16_len) = char_span_to_utf16(&live_chars, live_start, live_end);
+
+    let write_strategy = choose_span_write_strategy(
+        snapshot.supports_text_pattern,
+        snapshot.is_document_control,
+        snapshot.is_word_document,
+    );
+    let mut applied = false;
+    let mut abort_full_field_fallback = write_strategy == SpanWriteStrategy::SpanSelectAndPaste;
+    if write_strategy == SpanWriteStrategy::FullFieldValuePattern {
+        match lock_automation(service).set_value_with_readback(
+            snapshot.window,
+            Some(&snapshot.text),
+            &updated,
+        ) {
+            ValueWriteOutcome::Sensitive => {
+                return Err("Refusing to modify a password or protected text field.".to_string());
+            }
+            ValueWriteOutcome::StaleText => {
+                elocutio_desktop::elo_overlay::request_refresh();
+                return Err("The text changed before the edit could be applied.".to_string());
+            }
+            ValueWriteOutcome::Applied => applied = true,
+            ValueWriteOutcome::FallbackNeeded => {}
+        }
+    }
+
+    if !applied {
+        match lock_automation(service).select_span(SpanSelectRequest {
+            window: snapshot.window,
+            expected_live: snapshot.text.clone(),
+            char_start: live_start,
+            char_len: live_end - live_start,
+            utf16_start,
+            utf16_len,
+            expected_original: original.clone(),
+        }) {
+            SpanSelectOutcome::Sensitive => {
+                return Err("Refusing to modify a password or protected text field.".to_string());
+            }
+            SpanSelectOutcome::Selected => {
+                if !clipboard::activate_window(snapshot.window) {
+                    return Err(
+                        "Could not bring the target app to the front, so nothing was pasted."
+                            .to_string(),
+                    );
+                }
+                let clip_snapshot = clipboard::write_transient(&edit.text)?;
+                let paste_res = clipboard::send_ctrl_v();
+                if paste_res.is_ok() {
+                    let range = isize::try_from(utf16_start)
+                        .ok()
+                        .zip(isize::try_from(utf16_len).ok());
+                    for _ in 0..PASTE_READBACK_POLLS {
+                        std::thread::sleep(PASTE_READBACK_INTERVAL);
+                        if let Ok(Some((_, _, after))) = lock_automation(service).get_text_checked()
+                            && verify_paste_result(
+                                &snapshot.text,
+                                &original,
+                                range,
+                                &edit.text,
+                                &after,
+                            )
+                        {
+                            applied = true;
+                            break;
+                        }
+                    }
+                }
+                clipboard::restore(clip_snapshot);
+                paste_res?;
+                abort_full_field_fallback = true;
+            }
+            SpanSelectOutcome::Unsupported => {}
+        }
+    }
+
+    if !applied {
+        if abort_full_field_fallback {
+            elocutio_desktop::elo_overlay::request_refresh();
+            return Err(
+                "Target text selection or paste verification did not confirm the edit; aborted safely."
+                    .to_string(),
+            );
+        }
+        // Re-check that the live field still matches our pre-computed base before full-field paste.
+        if let Ok(Some((_, _, current_live))) = lock_automation(service).get_text_checked()
+            && texts_match_normalized(&snapshot.text, &current_live)
+        {
+            applied = paste_full_field_fallback(service, snapshot.window, &updated)?;
+        } else {
+            elocutio_desktop::elo_overlay::request_refresh();
+            return Err("The text changed before the edit could be applied.".to_string());
+        }
+    }
+
+    if !applied {
+        return Err("Unable to apply the edit via UIA write or paste fallback.".to_string());
+    }
+
+    if snapshot.pid > 0 {
+        let _ = elocutio_desktop::undo::record(snapshot.pid, &snapshot.text, &updated);
+    }
+    if let Some(replacement) = edit.voice_replacement
+        && let Err(error) =
+            elocutio_desktop::voice::record_accepted(&original, &replacement, &edit.category)
+    {
+        eprintln!("Could not record accepted edit: {error}");
+    }
+    elocutio_desktop::events::record_suggestion_event(
+        elocutio_desktop::events::EventKind::Accepted,
+        edit.rule_name,
+        original.chars().count(),
+        edit.text.chars().count(),
+    );
+
+    Ok(())
+}
+
+fn suggestion_replacement(original: &str, suggestion: &Suggestion) -> (String, Option<String>) {
+    match suggestion {
+        Suggestion::ReplaceWith(chars) => {
+            let text: String = chars.iter().collect();
+            (text.clone(), Some(text))
+        }
+        Suggestion::Remove => (String::new(), Some(String::new())),
+        Suggestion::InsertAfter(chars) => {
+            let suffix: String = chars.iter().collect();
+            (format!("{original}{suffix}"), None)
+        }
+    }
+}
+
+fn display_name_from_exe_path(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?.trim();
+    (!stem.is_empty()).then(|| stem.to_string())
+}
+
 /// Reports whether `hwnd` is in its GUI thread's modal move-or-resize loop.
 ///
 /// Win32 combines moving and resizing under `GUI_INMOVESIZE`. Checking `hwndMoveSize` ensures a
@@ -257,7 +797,7 @@ fn get_focused_monitor_scale() -> f64 {
 
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
 
-        x as f64 / 96.
+        if x > 0 { x as f64 / 96.0 } else { 1.0 }
     }
 }
 
@@ -282,7 +822,7 @@ fn look_up_application(bundle_id: &str) -> Option<ApplicationListEntry> {
     // In Windows, the application path is the bundle ID.
     let list = installed_applications_list();
     list.iter()
-        .find(|entry| entry.path.to_string_lossy() == bundle_id)
+        .find(|entry| entry.path.to_string_lossy().eq_ignore_ascii_case(bundle_id))
         .cloned()
 }
 
@@ -338,5 +878,65 @@ pub fn get_window_path(window_id: isize) -> WindowsResult<PathBuf> {
         Ok(PathBuf::from(OsString::from_wide(
             &buffer[..length as usize],
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        SpanWriteStrategy, choose_span_write_strategy, display_name_from_exe_path,
+        suggestion_replacement,
+    };
+    use harper_core::linting::Suggestion;
+    use std::path::Path;
+
+    #[test]
+    fn converts_harper_suggestions_to_span_replacements() {
+        let replace = Suggestion::ReplaceWith(vec!['t', 'h', 'e', 'r', 'e']);
+        assert_eq!(
+            suggestion_replacement("tehre", &replace),
+            ("there".to_string(), Some("there".to_string()))
+        );
+
+        let remove = Suggestion::Remove;
+        assert_eq!(
+            suggestion_replacement("extra", &remove),
+            (String::new(), Some(String::new()))
+        );
+
+        let insert = Suggestion::InsertAfter(vec![',']);
+        assert_eq!(
+            suggestion_replacement("Hello", &insert),
+            ("Hello,".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn derives_display_name_from_executable_path() {
+        assert_eq!(
+            display_name_from_exe_path(Path::new(r"C:\Program Files\Google\Chrome\chrome.exe")),
+            Some("chrome".to_string())
+        );
+        assert_eq!(display_name_from_exe_path(Path::new("")), None);
+    }
+
+    #[test]
+    fn rich_text_controls_always_use_span_selection_and_never_full_field_fallback() {
+        assert_eq!(
+            choose_span_write_strategy(true, false, false),
+            SpanWriteStrategy::SpanSelectAndPaste
+        );
+        assert_eq!(
+            choose_span_write_strategy(false, true, false),
+            SpanWriteStrategy::SpanSelectAndPaste
+        );
+        assert_eq!(
+            choose_span_write_strategy(false, false, true),
+            SpanWriteStrategy::SpanSelectAndPaste
+        );
+        assert_eq!(
+            choose_span_write_strategy(false, false, false),
+            SpanWriteStrategy::FullFieldValuePattern
+        );
     }
 }

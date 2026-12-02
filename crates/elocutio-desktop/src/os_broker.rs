@@ -295,6 +295,94 @@ pub fn utf16_to_byte_offset(text: &str, utf16_offset: usize) -> Option<usize> {
     (units == utf16_offset).then_some(text.len())
 }
 
+/// Converts a Unicode scalar slice `start..end` in `chars` to a `(utf16_start, utf16_len)` pair.
+pub fn char_span_to_utf16(chars: &[char], start: usize, end: usize) -> (usize, usize) {
+    let clamped_start = start.min(chars.len());
+    let clamped_end = end.min(chars.len()).max(clamped_start);
+    let utf16_start: usize = chars[..clamped_start].iter().map(|c| c.len_utf16()).sum();
+    let utf16_len: usize = chars[clamped_start..clamped_end]
+        .iter()
+        .map(|c| c.len_utf16())
+        .sum();
+    (utf16_start, utf16_len)
+}
+
+/// Relocates char span `start..end` from `source` inside `live`, guarding against concurrent edits.
+pub fn relocate_char_span(
+    source: &[char],
+    live: &[char],
+    start: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
+    if start > end || end > source.len() {
+        return None;
+    }
+    if source == live {
+        return Some((start, end));
+    }
+
+    let original = &source[start..end];
+    if original.is_empty() {
+        return None;
+    }
+    let len = original.len();
+    let is_word_char = |c: Option<&char>| c.is_some_and(|c| c.is_alphanumeric());
+    let fits_at = |position: usize| {
+        live.get(position..position + len) == Some(original)
+            && is_word_char(position.checked_sub(1).and_then(|i| live.get(i)))
+                == is_word_char(start.checked_sub(1).and_then(|i| source.get(i)))
+            && is_word_char(live.get(position + len)) == is_word_char(source.get(end))
+    };
+
+    if fits_at(start) {
+        return Some((start, end));
+    }
+
+    // Typing before the span shifts it by roughly the change in length.
+    let window = live.len().abs_diff(source.len()) + 32;
+    let first = start.saturating_sub(window);
+    let last = (start + window).min(live.len().saturating_sub(len));
+    let mut candidates = (first..=last).filter(|&position| fits_at(position));
+    let position = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    Some((position, position + len))
+}
+
+/// Applies `replacement` for char span `start..end` of `source_text` against `live_text`.
+///
+/// Returns `(updated_text, original_span_text, live_char_start, live_char_end)`, or `None` if
+/// the field changed such that the span can no longer be uniquely placed.
+pub fn apply_char_span_to_text(
+    source_text: &str,
+    live_text: &str,
+    start: usize,
+    end: usize,
+    replacement: &str,
+) -> Option<(String, String, usize, usize)> {
+    let source_chars: Vec<char> = source_text.chars().collect();
+    let live_chars: Vec<char> = live_text.chars().collect();
+    let clamped_start = start.min(source_chars.len());
+    let clamped_end = end.min(source_chars.len()).max(clamped_start);
+    let (live_start, live_end) =
+        relocate_char_span(&source_chars, &live_chars, clamped_start, clamped_end)?;
+
+    let original: String = live_chars[live_start..live_end].iter().collect();
+    let mut updated: String = live_chars[..live_start].iter().collect();
+    updated.push_str(replacement);
+    updated.extend(&live_chars[live_end..]);
+    Some((updated, original, live_start, live_end))
+}
+
+/// Compares field text while ignoring CRLF vs LF line-ending differences across UI controls.
+pub fn texts_match_normalized(expected: &str, actual: &str) -> bool {
+    if expected == actual {
+        return true;
+    }
+    expected.replace("\r\n", "\n") == actual.replace("\r\n", "\n")
+}
+
 #[cfg(test)]
 mod paste_verification_tests {
     use super::{utf16_to_byte_offset, verify_paste_result};
@@ -435,5 +523,49 @@ mod paste_verification_tests {
             "",
             "hello  world"
         ));
+    }
+}
+
+#[cfg(test)]
+mod span_replacement_tests {
+    use super::{apply_char_span_to_text, char_span_to_utf16, texts_match_normalized};
+
+    #[test]
+    fn applies_exact_and_shifted_span_edits() {
+        let (updated, original, start, end) =
+            apply_char_span_to_text("hello tehre world", "hello tehre world", 6, 11, "there")
+                .expect("exact span");
+        assert_eq!(updated, "hello there world");
+        assert_eq!(original, "tehre");
+        assert_eq!((start, end), (6, 11));
+
+        let (shifted, orig_shifted, s_start, s_end) = apply_char_span_to_text(
+            "hello tehre world",
+            "well, hello tehre world",
+            6,
+            11,
+            "there",
+        )
+        .expect("shifted span");
+        assert_eq!(shifted, "well, hello there world");
+        assert_eq!(orig_shifted, "tehre");
+        assert_eq!((s_start, s_end), (12, 17));
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_removed_span() {
+        assert!(
+            apply_char_span_to_text("first: tehre", "modified: tehre and tehre", 7, 12, "there")
+                .is_none()
+        );
+        assert!(apply_char_span_to_text("hello tehre", "hello world", 6, 11, "there").is_none());
+    }
+
+    #[test]
+    fn converts_unicode_char_spans_to_utf16_and_normalizes_newlines() {
+        let chars: Vec<char> = "😀 tehre".chars().collect();
+        assert_eq!(char_span_to_utf16(&chars, 2, 7), (3, 5));
+        assert!(texts_match_normalized("line1\nline2", "line1\r\nline2"));
+        assert!(!texts_match_normalized("line1\nline2", "line1\nother"));
     }
 }

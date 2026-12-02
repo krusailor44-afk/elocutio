@@ -734,40 +734,7 @@ fn relocate_span(
     start: usize,
     end: usize,
 ) -> Option<(usize, usize)> {
-    if start > end || end > source.len() {
-        return None;
-    }
-    if source == live {
-        return Some((start, end));
-    }
-
-    let original = &source[start..end];
-    if original.is_empty() {
-        return None;
-    }
-    let len = original.len();
-    let is_word_char = |c: Option<&char>| c.is_some_and(|c| c.is_alphanumeric());
-    let fits_at = |position: usize| {
-        live.get(position..position + len) == Some(original)
-            && is_word_char(position.checked_sub(1).and_then(|i| live.get(i)))
-                == is_word_char(start.checked_sub(1).and_then(|i| source.get(i)))
-            && is_word_char(live.get(position + len)) == is_word_char(source.get(end))
-    };
-
-    if fits_at(start) {
-        return Some((start, end));
-    }
-
-    // Typing before the span shifts it by about the change in length.
-    let window = live.len().abs_diff(source.len()) + 32;
-    let first = start.saturating_sub(window);
-    let last = (start + window).min(live.len().saturating_sub(len));
-    let mut candidates = (first..=last).filter(|&position| fits_at(position));
-    let position = candidates.next()?;
-    if candidates.next().is_some() {
-        return None;
-    }
-    Some((position, position + len))
+    elocutio_desktop::os_broker::relocate_char_span(source, live, start, end)
 }
 
 pub(super) fn get_selected_utf16_range(element: &AXUIElement) -> Option<(isize, isize)> {
