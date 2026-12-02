@@ -470,16 +470,60 @@ pub fn set_overlay_input_focus(focused: bool) {
         let _ = app.run_on_main_thread(move || {
             if focused {
                 if let Some(overlay_win) = app_for_main.get_webview_window("elo-overlay") {
+                    remember_windows_input_target();
                     let _ = overlay_win.set_ignore_cursor_events(false);
                     IGNORING_CURSOR.store(false, Ordering::Relaxed);
                     let _ = overlay_win.set_focus();
                     let _ = app_for_main.emit("elo-overlay-input-ready", true);
                 }
-            } else if let Some(overlay_win) = app_for_main.get_webview_window("elo-overlay") {
-                let _ = overlay_win.set_ignore_cursor_events(true);
-                IGNORING_CURSOR.store(true, Ordering::Relaxed);
+            } else {
+                if let Some(overlay_win) = app_for_main.get_webview_window("elo-overlay") {
+                    let _ = overlay_win.set_ignore_cursor_events(true);
+                    IGNORING_CURSOR.store(true, Ordering::Relaxed);
+                }
+                // Hand focus back to the app the user was typing in, as macOS does, so their next
+                // keystrokes do not land in the overlay.
+                restore_windows_input_target();
             }
         });
+    }
+}
+
+/// The foreground window (outside Elocutio) when the overlay took keyboard focus.
+#[cfg(target_os = "windows")]
+static WINDOWS_INPUT_TARGET: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+
+/// Records the current foreground window so focus can return to it, unless it belongs to
+/// Elocutio itself (the overlay may already hold focus).
+#[cfg(target_os = "windows")]
+fn remember_windows_input_target() {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.0.is_null() {
+        return;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(foreground, Some(&mut pid)) };
+    if pid != 0 && pid != std::process::id() {
+        WINDOWS_INPUT_TARGET.store(foreground.0 as isize, Ordering::SeqCst);
+    }
+}
+
+/// Returns keyboard focus to the window recorded by [`remember_windows_input_target`].
+#[cfg(target_os = "windows")]
+fn restore_windows_input_target() {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SetForegroundWindow};
+
+    let target = WINDOWS_INPUT_TARGET.swap(0, Ordering::SeqCst);
+    if target == 0 {
+        return;
+    }
+    let hwnd = HWND(target as *mut std::ffi::c_void);
+    if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        let _ = unsafe { SetForegroundWindow(hwnd) };
     }
 }
 
@@ -985,6 +1029,95 @@ fn active_display_quartz_bounds(
     )
 }
 
+/// Converts a monitor rectangle in physical pixels to the logical coordinates the Windows broker
+/// reports, which divide physical pixels by the monitor's DPI scale.
+#[cfg(any(target_os = "windows", test))]
+fn physical_to_logical_monitor_rect(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    scale: f64,
+) -> (f64, f64, f64, f64) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    (
+        f64::from(x) / scale,
+        f64::from(y) / scale,
+        f64::from(width) / scale,
+        f64::from(height) / scale,
+    )
+}
+
+/// The monitor the overlay last covered, in logical units (what the rest of the overlay uses)
+/// and physical pixels (what `SetWindowPos` needs).
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+struct WindowsMonitorBounds {
+    logical: (f64, f64, f64, f64),
+    physical: (i32, i32, i32, i32),
+}
+
+#[cfg(target_os = "windows")]
+static LAST_WINDOWS_MONITOR: StdMutex<Option<WindowsMonitorBounds>> = StdMutex::new(None);
+
+/// The DPI scale of a monitor (1.0 at 96 DPI).
+#[cfg(target_os = "windows")]
+fn windows_monitor_scale(hmon: windows::Win32::Graphics::Gdi::HMONITOR) -> f64 {
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+    let _ = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+    if dpi_x > 0 {
+        f64::from(dpi_x) / 96.0
+    } else {
+        1.0
+    }
+}
+
+/// The scale the Windows broker divided field and cursor coordinates by: that of the monitor
+/// holding the foreground window.
+#[cfg(target_os = "windows")]
+fn windows_foreground_scale() -> f64 {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let hmon = unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST) };
+    windows_monitor_scale(hmon)
+}
+
+/// The physical pixel rectangle for overlay bounds produced by `active_display_quartz_bounds`.
+#[cfg(target_os = "windows")]
+fn windows_physical_bounds(mon_x: f64, mon_y: f64, mon_w: f64, mon_h: f64) -> (i32, i32, i32, i32) {
+    let close = |a: f64, b: f64| (a - b).abs() < 0.5;
+    let last = *LAST_WINDOWS_MONITOR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(bounds) = last {
+        let (lx, ly, lw, lh) = bounds.logical;
+        if close(lx, mon_x) && close(ly, mon_y) && close(lw, mon_w) && close(lh, mon_h) {
+            return bounds.physical;
+        }
+    }
+    let scale = windows_foreground_scale();
+    (
+        (mon_x * scale).round() as i32,
+        (mon_y * scale).round() as i32,
+        (mon_w * scale).round() as i32,
+        (mon_h * scale).round() as i32,
+    )
+}
+
+/// The bounds of the monitor holding the target field (or the cursor), in the same logical
+/// units the Windows broker uses for field rectangles and the cursor.
+///
+/// Monitor rectangles from `GetMonitorInfoW` are physical pixels, while the broker divides
+/// physical coordinates by the foreground monitor's DPI scale. Mixing the two misplaces
+/// underlines on any scaled monitor that is not at the desktop origin, so the physical
+/// rectangle is converted here and kept for `SetWindowPos`.
 #[cfg(target_os = "windows")]
 fn active_display_quartz_bounds(
     app: &AppHandle,
@@ -996,15 +1129,17 @@ fn active_display_quartz_bounds(
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     };
 
+    let broker_scale = windows_foreground_scale();
+    let to_physical = |value: f64| (value * broker_scale).round() as i32;
     let pt = if let Some(target) = target_rect {
         POINT {
-            x: (target.x + target.width * 0.5) as i32,
-            y: (target.y + target.height * 0.5) as i32,
+            x: to_physical(target.x + target.width * 0.5),
+            y: to_physical(target.y + target.height * 0.5),
         }
     } else if let Some(cursor) = fallback_cursor {
         POINT {
-            x: cursor.x as i32,
-            y: cursor.y as i32,
+            x: to_physical(f64::from(cursor.x)),
+            y: to_physical(f64::from(cursor.y)),
         }
     } else {
         POINT { x: 0, y: 0 }
@@ -1016,11 +1151,25 @@ fn active_display_quartz_bounds(
         ..Default::default()
     };
     if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
-        let mx = mi.rcMonitor.left as f64;
-        let my = mi.rcMonitor.top as f64;
-        let mw = (mi.rcMonitor.right - mi.rcMonitor.left) as f64;
-        let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top) as f64;
-        (mx, my, mw.max(800.0), mh.max(600.0), mh.max(600.0))
+        let physical = (
+            mi.rcMonitor.left,
+            mi.rcMonitor.top,
+            (mi.rcMonitor.right - mi.rcMonitor.left).max(1),
+            (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1),
+        );
+        let logical = physical_to_logical_monitor_rect(
+            physical.0,
+            physical.1,
+            physical.2,
+            physical.3,
+            windows_monitor_scale(hmon),
+        );
+        *LAST_WINDOWS_MONITOR
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some(WindowsMonitorBounds { logical, physical });
+        let (lx, ly, lw, lh) = logical;
+        (lx, ly, lw, lh, lh)
     } else if let Ok(Some(monitor)) = app.primary_monitor() {
         let scale = monitor.scale_factor().max(1.0);
         let pos = monitor.position();
@@ -1241,13 +1390,14 @@ fn configure_windows_overlay_hwnd(
     mon_h: f64,
 ) {
     let win = window.clone();
+    let (phys_x, phys_y, phys_w, phys_h) = windows_physical_bounds(mon_x, mon_y, mon_w, mon_h);
     let _ = app.run_on_main_thread(move || {
         use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
-            CallWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetWindowLongW, HWND_TOPMOST, MA_ACTIVATE,
-            MA_NOACTIVATE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-            SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, WM_MOUSEACTIVATE, WNDPROC,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            CallWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetWindowLongPtrW, GetWindowLongW,
+            HWND_TOPMOST, MA_ACTIVATE, MA_NOACTIVATE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
+            ShowWindow, WM_MOUSEACTIVATE, WNDPROC, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         };
 
         let Ok(hwnd) = win.hwnd() else {
@@ -1262,10 +1412,10 @@ fn configure_windows_overlay_hwnd(
             let _ = SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
-                mon_x as i32,
-                mon_y as i32,
-                mon_w as i32,
-                mon_h as i32,
+                phys_x,
+                phys_y,
+                phys_w,
+                phys_h,
                 SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
 
@@ -1298,12 +1448,13 @@ fn configure_windows_overlay_hwnd(
                 }
             }
 
-            let old_proc = SetWindowLongPtrW(
-                hwnd,
-                GWLP_WNDPROC,
-                overlay_subclass_proc as *const () as usize as isize,
-            );
-            PREV_WND_PROC.store(old_proc, Ordering::SeqCst);
+            // Installing the hook twice would store the hook as its own "previous" procedure and
+            // recurse until the stack overflows.
+            let hook = overlay_subclass_proc as *const () as usize as isize;
+            if GetWindowLongPtrW(hwnd, GWLP_WNDPROC) != hook {
+                let old_proc = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hook);
+                PREV_WND_PROC.store(old_proc, Ordering::SeqCst);
+            }
 
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
@@ -1344,6 +1495,7 @@ fn sync_overlay_window_to_display(
     let Some(win) = app.get_webview_window("elo-overlay") else {
         return;
     };
+    let (phys_x, phys_y, phys_w, phys_h) = windows_physical_bounds(mon_x, mon_y, mon_w, mon_h);
     let _ = app.run_on_main_thread(move || {
         use windows::Win32::UI::WindowsAndMessaging::{
             HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
@@ -1357,10 +1509,10 @@ fn sync_overlay_window_to_display(
             let _ = SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
-                mon_x as i32,
-                mon_y as i32,
-                mon_w as i32,
-                mon_h as i32,
+                phys_x,
+                phys_y,
+                phys_w,
+                phys_h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
@@ -2896,6 +3048,32 @@ mod tests {
         let sec_overflow_clamped = sec_overflow.clamp_to_bounds(-1920.0, 0.0, 0.0, 1080.0, 16.0);
         assert_eq!(sec_overflow_clamped.x, 0.0 - 300.0 - 16.0);
         assert_eq!(sec_overflow_clamped.y, 1080.0 - 200.0 - 16.0);
+    }
+
+    #[test]
+    fn physical_monitor_rects_convert_to_the_brokers_logical_units() {
+        // A 150% monitor to the right of a 2560-px primary: field and cursor coordinates from
+        // the broker are physical / 1.5, so the overlay origin must be too.
+        let (x, y, w, h) = super::physical_to_logical_monitor_rect(2560, 0, 3840, 2160, 1.5);
+        assert_eq!((x, y, w, h), (2560.0 / 1.5, 0.0, 2560.0, 1440.0));
+
+        // A field at physical x = 3000 on that monitor sits 440 physical px (≈293 logical) in.
+        let field_logical_x = 3000.0 / 1.5;
+        assert!((field_logical_x - x - 440.0 / 1.5).abs() < 1e-9);
+
+        // Negative origins (a monitor left of the primary) and bad scales stay sane.
+        assert_eq!(
+            super::physical_to_logical_monitor_rect(-1920, -200, 1920, 1080, 1.25),
+            (-1536.0, -160.0, 1536.0, 864.0)
+        );
+        assert_eq!(
+            super::physical_to_logical_monitor_rect(0, 0, 1920, 1080, 0.0),
+            (0.0, 0.0, 1920.0, 1080.0)
+        );
+        assert_eq!(
+            super::physical_to_logical_monitor_rect(0, 0, 1920, 1080, f64::NAN),
+            (0.0, 0.0, 1920.0, 1080.0)
+        );
     }
 
     #[test]
