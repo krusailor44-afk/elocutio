@@ -155,6 +155,8 @@ pub struct EloOverlaySnapshot {
     pub app_bundle_id: String,
     pub app_name: String,
     pub field_rect: Option<EloRect>,
+    #[serde(default)]
+    pub work_area: Option<EloRect>,
     pub widget_rect: Option<EloRect>,
     pub alerts: Vec<EloAlert>,
     pub tone: Option<String>,
@@ -1179,6 +1181,122 @@ fn active_display_quartz_bounds(
         (f64::from(pos.x) / scale, f64::from(pos.y) / scale, w, h, h)
     } else {
         (0.0, 0.0, 1920.0, 1080.0, 1080.0)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn active_display_work_area(
+    target_rect: Option<Rect>,
+    fallback_cursor: Option<egui::Pos2>,
+    mon_x: f64,
+    mon_y: f64,
+    mon_w: f64,
+    mon_h: f64,
+) -> EloRect {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
+
+    let pt = if let Some(target) = target_rect {
+        POINT {
+            x: (target.x + target.width * 0.5) as i32,
+            y: (target.y + target.height * 0.5) as i32,
+        }
+    } else if let Some(cursor) = fallback_cursor {
+        POINT {
+            x: cursor.x as i32,
+            y: cursor.y as i32,
+        }
+    } else {
+        POINT { x: 0, y: 0 }
+    };
+
+    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+        let wx = mi.rcWork.left as f64 - mon_x;
+        let wy = mi.rcWork.top as f64 - mon_y;
+        let ww = ((mi.rcWork.right - mi.rcWork.left) as f64).max(320.0);
+        let wh = ((mi.rcWork.bottom - mi.rcWork.top) as f64).max(240.0);
+        EloRect {
+            x: wx,
+            y: wy,
+            width: ww,
+            height: wh,
+        }
+    } else {
+        EloRect {
+            x: 0.0,
+            y: 0.0,
+            width: mon_w,
+            height: mon_h,
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn active_display_work_area(
+    _target_rect: Option<Rect>,
+    _fallback_cursor: Option<egui::Pos2>,
+    _mon_x: f64,
+    _mon_y: f64,
+    mon_w: f64,
+    mon_h: f64,
+) -> EloRect {
+    EloRect {
+        x: 0.0,
+        y: 0.0,
+        width: mon_w,
+        height: mon_h,
+    }
+}
+
+/// Places a hover popover cleanly below `span_rect`, or flips it strictly above `span_rect`
+/// when near the bottom of `work_area`, ensuring zero overlap with the underlined word.
+pub fn compute_popover_rect(
+    span_rect: EloRect,
+    popover_width: f64,
+    popover_height: f64,
+    work_area: EloRect,
+    vertical_gap: f64,
+) -> EloRect {
+    let edge_pad = 12.0;
+    let gap = vertical_gap.max(6.0);
+    let min_x = work_area.x + edge_pad;
+    let max_x = (work_area.x + work_area.width - popover_width - edge_pad).max(min_x);
+    let x = span_rect.x.clamp(min_x, max_x);
+
+    let below_y = span_rect.y + span_rect.height + gap;
+    let work_bottom = work_area.y + work_area.height - edge_pad;
+    let y = if below_y + popover_height <= work_bottom {
+        below_y
+    } else {
+        let min_y = work_area.y + edge_pad;
+        (span_rect.y - popover_height - gap).max(min_y)
+    };
+
+    EloRect {
+        x,
+        y,
+        width: popover_width,
+        height: popover_height,
+    }
+}
+
+/// Dismisses any open hover popover when the focused field's text buffer changes.
+fn dismiss_popover_on_text_change(
+    state: &mut SharedOverlayState,
+    prev_text_hash: Option<u64>,
+    new_text_hash: Option<u64>,
+) -> bool {
+    if prev_text_hash.is_some() && new_text_hash != prev_text_hash {
+        state.frontend_card_rect.take().is_some()
+    } else {
+        false
     }
 }
 
@@ -2228,6 +2346,7 @@ fn hit_test(state: &SharedOverlayState, cursor: Option<egui::Pos2>) -> (bool, Op
 fn run_hit_test_loop(app: &AppHandle) {
     let mut prev_mouse_down = false;
     let mut press_origin: Option<(f64, f64)> = None;
+    let mut hover_outside_since: Option<Instant> = None;
 
     loop {
         let idle = !OVERLAY_RUNNING.load(Ordering::Relaxed) || {
@@ -2247,6 +2366,7 @@ fn run_hit_test_loop(app: &AppHandle) {
 
         let mouse_down = is_left_mouse_button_down();
         if cursor_over_interactive && let Some((lx, ly)) = logical_cursor {
+            hover_outside_since = None;
             if mouse_down && !prev_mouse_down {
                 press_origin = Some((lx, ly));
             } else if !mouse_down
@@ -2258,6 +2378,7 @@ fn run_hit_test_loop(app: &AppHandle) {
             }
         } else {
             if mouse_down && !prev_mouse_down {
+                hover_outside_since = None;
                 let had_card = lock_state().frontend_card_rect.take().is_some();
                 if OVERLAY_INPUT_FOCUSED.load(Ordering::Relaxed) {
                     set_overlay_input_focus(false);
@@ -2266,6 +2387,24 @@ fn run_hit_test_loop(app: &AppHandle) {
                     let _ = app.emit("elo-overlay-outside-click", ());
                     request_refresh();
                 }
+            } else if !mouse_down && !OVERLAY_INPUT_FOCUSED.load(Ordering::Relaxed) {
+                let has_card = {
+                    let guard = lock_state();
+                    !guard.is_dragging && guard.frontend_card_rect.is_some()
+                };
+                if has_card {
+                    let elapsed = hover_outside_since
+                        .get_or_insert_with(Instant::now)
+                        .elapsed();
+                    if elapsed >= Duration::from_millis(120) {
+                        hover_outside_since = None;
+                        let _ = app.emit("elo-overlay-hover-leave", ());
+                    }
+                } else {
+                    hover_outside_since = None;
+                }
+            } else {
+                hover_outside_since = None;
             }
             if !mouse_down {
                 press_origin = None;
@@ -2290,6 +2429,7 @@ fn run_overlay_loop(
     let mut active_lints: ActiveLints = Vec::new();
     let mut next_poll = Instant::now();
     let mut last_emitted_hash: u64 = 0;
+    let mut last_observed_text_hash: Option<u64> = None;
     let mut cached_linter_state: Option<(
         harper_core::Dialect,
         u64,
@@ -2341,17 +2481,14 @@ fn run_overlay_loop(
             emit_card_command(app, command);
         }
 
-        // While the user is dragging `"elo"`, hovering/clicking `"elo"`, or reviewing an open
-        // suggestion/rewrite card (and hasn't focused the Studio window), keep the snapshot stable
-        // so clicking on the overlay never loses the target text field or closes the card.
+        // While the user is dragging `"elo"` or typing inside the overlay's own rewrite input
+        // (and hasn't focused the Studio window), keep the snapshot stable so dragging or typing
+        // in the overlay never loses the target text field or closes the card.
         if !force_refresh && !is_studio_window_focused() {
             let interacting = {
                 let guard = lock_state();
                 guard.snapshot.field_active
-                    && (guard.is_dragging
-                        || CURSOR_OVER_INTERACTIVE.load(Ordering::Relaxed)
-                        || guard.frontend_card_rect.is_some()
-                        || OVERLAY_INPUT_FOCUSED.load(Ordering::Relaxed))
+                    && (guard.is_dragging || OVERLAY_INPUT_FOCUSED.load(Ordering::Relaxed))
             };
             if interacting {
                 continue;
@@ -2436,6 +2573,8 @@ fn run_overlay_loop(
         let cursor_pos = broker.cursor_position();
         let (mon_x, mon_y, mon_w, mon_h, main_h) =
             active_display_quartz_bounds(app, raw_field_rect, cursor_pos);
+        let work_area =
+            active_display_work_area(raw_field_rect, cursor_pos, mon_x, mon_y, mon_w, mon_h);
         let app_changed = lock_state().snapshot.app_bundle_id != bundle_id && has_active_field;
         sync_overlay_window_to_display(app, mon_x, mon_y, mon_w, mon_h, main_h, app_changed);
 
@@ -2563,9 +2702,23 @@ fn run_overlay_loop(
             .collect();
 
         let target_pid = broker.focused_pid().unwrap_or(0);
+        let current_text_hash = if has_active_field {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            source_text.hash(&mut hasher);
+            Some(hasher.finish())
+        } else {
+            None
+        };
 
-        let snapshot = {
+        let (snapshot, dismissed_by_typing) = {
             let mut guard = lock_state();
+            let dismissed = !OVERLAY_INPUT_FOCUSED.load(Ordering::Relaxed)
+                && dismiss_popover_on_text_change(
+                    &mut guard,
+                    last_observed_text_hash,
+                    current_text_hash,
+                );
             // The widget shows only while text is selected, just under the selection, and hides
             // when another window covers it.
             let widget_rect = selection
@@ -2589,6 +2742,7 @@ fn run_overlay_loop(
                 app_bundle_id: bundle_id,
                 app_name,
                 field_rect,
+                work_area: Some(work_area),
                 widget_rect,
                 alerts,
                 tone,
@@ -2601,8 +2755,12 @@ fn run_overlay_loop(
                 card_command_seq: guard.snapshot.card_command_seq,
             };
             guard.snapshot = snap.clone();
-            snap
+            (snap, dismissed)
         };
+        last_observed_text_hash = current_text_hash;
+        if dismissed_by_typing {
+            let _ = app.emit("elo-overlay-outside-click", ());
+        }
 
         // Emit update event when snapshot changes
         let state_hash = {
@@ -3133,5 +3291,55 @@ mod tests {
             "com.apple.Notes"
         ));
         assert!(!integration_bundle_matches("notepad.exe", "calc.exe"));
+    }
+
+    #[test]
+    fn popover_places_below_span_when_room_available() {
+        let work_area = rect(0.0, 0.0, 1920.0, 1032.0);
+        let span = rect(240.0, 300.0, 72.0, 22.0);
+        let pop = compute_popover_rect(span, 246.0, 180.0, work_area, 8.0);
+
+        assert!(pop.y >= span.y + span.height + 8.0);
+        assert!(pop.y + pop.height <= work_area.y + work_area.height - 12.0);
+    }
+
+    #[test]
+    fn popover_flips_strictly_above_span_near_bottom_of_work_area() {
+        let work_area = rect(0.0, 0.0, 1920.0, 1032.0);
+        let span = rect(320.0, 960.0, 84.0, 22.0);
+        let pop = compute_popover_rect(span, 246.0, 200.0, work_area, 8.0);
+
+        assert!(pop.y + pop.height <= span.y - 8.0);
+        assert!(pop.y >= work_area.y + 12.0);
+    }
+
+    #[test]
+    fn popover_clamps_horizontally_within_work_area() {
+        let work_area = rect(0.0, 0.0, 1280.0, 720.0);
+        let span = rect(1220.0, 200.0, 50.0, 22.0);
+        let pop = compute_popover_rect(span, 246.0, 180.0, work_area, 8.0);
+
+        assert!(pop.x + pop.width <= work_area.x + work_area.width - 12.0);
+        assert!(pop.x >= work_area.x + 12.0);
+    }
+
+    #[test]
+    fn typing_text_change_dismisses_open_popover() {
+        let mut state = active_state();
+        state.frontend_card_rect = Some(rect(100.0, 200.0, 246.0, 180.0));
+
+        assert!(!dismiss_popover_on_text_change(
+            &mut state,
+            Some(42),
+            Some(42)
+        ));
+        assert!(state.frontend_card_rect.is_some());
+
+        assert!(dismiss_popover_on_text_change(
+            &mut state,
+            Some(42),
+            Some(99)
+        ));
+        assert!(state.frontend_card_rect.is_none());
     }
 }
