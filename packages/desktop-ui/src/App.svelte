@@ -1061,7 +1061,7 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
     });
 
     const unlistenHoverLeavePromise = listen("elo-overlay-hover-leave", () => {
-      if (overlayPopoverMode === "mini" || overlayPopoverMode === "sentence") {
+      if (isWindows && (overlayPopoverMode === "mini" || overlayPopoverMode === "sentence")) {
         overlayPopoverMode = "closed";
         overlayHoveredAlertId = null;
         syncOverlayRegions();
@@ -1169,6 +1169,7 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
       overlayPopoverMode = "closed";
       overlayHoveredAlertId = null;
     } else if (
+      isWindows &&
       prevSourceText !== snap.source_text &&
       (overlayPopoverMode === "mini" || overlayPopoverMode === "sentence")
     ) {

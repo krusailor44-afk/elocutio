@@ -1311,13 +1311,31 @@ pub fn compute_popover_rect(
     }
 }
 
-/// Dismisses any open hover popover when the focused field's text buffer changes.
+/// Whether the polling loop should freeze snapshot updates while the user interacts with the
+/// overlay. On Windows, hovering or viewing a card does not freeze polling so typing in the
+/// active editor can still dismiss the popover immediately; macOS keeps its original freeze.
+fn should_freeze_overlay_snapshot(
+    is_windows: bool,
+    is_dragging: bool,
+    cursor_over_interactive: bool,
+    has_open_card: bool,
+    input_focused: bool,
+) -> bool {
+    if is_windows {
+        is_dragging || input_focused
+    } else {
+        is_dragging || cursor_over_interactive || has_open_card || input_focused
+    }
+}
+
+/// Dismisses any open hover popover when the focused field's text buffer changes (Windows only).
 fn dismiss_popover_on_text_change(
+    is_windows: bool,
     state: &mut SharedOverlayState,
     prev_text_hash: Option<u64>,
     new_text_hash: Option<u64>,
 ) -> bool {
-    if prev_text_hash.is_some() && new_text_hash != prev_text_hash {
+    if is_windows && prev_text_hash.is_some() && new_text_hash != prev_text_hash {
         state.frontend_card_rect.take().is_some()
     } else {
         false
@@ -2411,7 +2429,10 @@ fn run_hit_test_loop(app: &AppHandle) {
                     let _ = app.emit("elo-overlay-outside-click", ());
                     request_refresh();
                 }
-            } else if !mouse_down && !OVERLAY_INPUT_FOCUSED.load(Ordering::Relaxed) {
+            } else if cfg!(target_os = "windows")
+                && !mouse_down
+                && !OVERLAY_INPUT_FOCUSED.load(Ordering::Relaxed)
+            {
                 let has_card = {
                     let guard = lock_state();
                     !guard.is_dragging && guard.frontend_card_rect.is_some()
@@ -2505,14 +2526,20 @@ fn run_overlay_loop(
             emit_card_command(app, command);
         }
 
-        // While the user is dragging `"elo"` or typing inside the overlay's own rewrite input
-        // (and hasn't focused the Studio window), keep the snapshot stable so dragging or typing
-        // in the overlay never loses the target text field or closes the card.
+        // Keep the snapshot stable while interacting with the overlay (Windows freezes only while
+        // dragging or typing into the overlay's own rewrite input so editor typing still dismisses
+        // open popovers; macOS retains its original freeze behavior).
         if !force_refresh && !is_studio_window_focused() {
             let interacting = {
                 let guard = lock_state();
                 guard.snapshot.field_active
-                    && (guard.is_dragging || OVERLAY_INPUT_FOCUSED.load(Ordering::Relaxed))
+                    && should_freeze_overlay_snapshot(
+                        cfg!(target_os = "windows"),
+                        guard.is_dragging,
+                        CURSOR_OVER_INTERACTIVE.load(Ordering::Relaxed),
+                        guard.frontend_card_rect.is_some(),
+                        OVERLAY_INPUT_FOCUSED.load(Ordering::Relaxed),
+                    )
             };
             if interacting {
                 continue;
@@ -2739,6 +2766,7 @@ fn run_overlay_loop(
             let mut guard = lock_state();
             let dismissed = !OVERLAY_INPUT_FOCUSED.load(Ordering::Relaxed)
                 && dismiss_popover_on_text_change(
+                    cfg!(target_os = "windows"),
                     &mut guard,
                     last_observed_text_hash,
                     current_text_hash,
@@ -3366,11 +3394,43 @@ mod tests {
     }
 
     #[test]
-    fn typing_text_change_dismisses_open_popover() {
+    fn snapshot_freeze_allows_typing_detection_only_on_windows() {
+        // Non-Windows (macOS) freezes whenever cursor hovers interactive regions or a card is open.
+        assert!(should_freeze_overlay_snapshot(
+            false, false, true, false, false
+        ));
+        assert!(should_freeze_overlay_snapshot(
+            false, false, false, true, false
+        ));
+        // Windows freezes only when dragging or typing inside the overlay input.
+        assert!(!should_freeze_overlay_snapshot(
+            true, false, true, true, false
+        ));
+        assert!(should_freeze_overlay_snapshot(
+            true, true, false, false, false
+        ));
+        assert!(should_freeze_overlay_snapshot(
+            true, false, false, false, true
+        ));
+    }
+
+    #[test]
+    fn typing_text_change_dismisses_open_popover_on_windows_only() {
         let mut state = active_state();
         state.frontend_card_rect = Some(rect(100.0, 200.0, 246.0, 180.0));
 
+        // Non-Windows (macOS) does not auto-dismiss on text change.
         assert!(!dismiss_popover_on_text_change(
+            false,
+            &mut state,
+            Some(42),
+            Some(99)
+        ));
+        assert!(state.frontend_card_rect.is_some());
+
+        // Windows keeps card when text hash is unchanged, and dismisses when it changes.
+        assert!(!dismiss_popover_on_text_change(
+            true,
             &mut state,
             Some(42),
             Some(42)
@@ -3378,6 +3438,7 @@ mod tests {
         assert!(state.frontend_card_rect.is_some());
 
         assert!(dismiss_popover_on_text_change(
+            true,
             &mut state,
             Some(42),
             Some(99)
