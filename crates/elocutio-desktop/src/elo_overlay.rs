@@ -1184,6 +1184,25 @@ fn active_display_quartz_bounds(
     }
 }
 
+/// Converts a monitor work area (`rcWork`, physical pixels) into overlay-local logical
+/// coordinates: the same units as `mon_x`/`mon_y` and the alert rectangles.
+#[cfg(any(target_os = "windows", test))]
+fn overlay_work_area_from_physical(
+    work_physical: (i32, i32, i32, i32),
+    scale: f64,
+    mon_x: f64,
+    mon_y: f64,
+) -> EloRect {
+    let (left, top, width, height) = work_physical;
+    let (x, y, w, h) = physical_to_logical_monitor_rect(left, top, width, height, scale);
+    EloRect {
+        x: x - mon_x,
+        y: y - mon_y,
+        width: w.max(320.0),
+        height: h.max(240.0),
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn active_display_work_area(
     target_rect: Option<Rect>,
@@ -1198,15 +1217,19 @@ fn active_display_work_area(
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     };
 
+    // The field rectangle and cursor are logical (physical ÷ the foreground monitor's scale),
+    // so map them back to physical pixels before asking which monitor they are on.
+    let broker_scale = windows_foreground_scale();
+    let to_physical = |value: f64| (value * broker_scale).round() as i32;
     let pt = if let Some(target) = target_rect {
         POINT {
-            x: (target.x + target.width * 0.5) as i32,
-            y: (target.y + target.height * 0.5) as i32,
+            x: to_physical(target.x + target.width * 0.5),
+            y: to_physical(target.y + target.height * 0.5),
         }
     } else if let Some(cursor) = fallback_cursor {
         POINT {
-            x: cursor.x as i32,
-            y: cursor.y as i32,
+            x: to_physical(f64::from(cursor.x)),
+            y: to_physical(f64::from(cursor.y)),
         }
     } else {
         POINT { x: 0, y: 0 }
@@ -1218,16 +1241,17 @@ fn active_display_work_area(
         ..Default::default()
     };
     if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
-        let wx = mi.rcWork.left as f64 - mon_x;
-        let wy = mi.rcWork.top as f64 - mon_y;
-        let ww = ((mi.rcWork.right - mi.rcWork.left) as f64).max(320.0);
-        let wh = ((mi.rcWork.bottom - mi.rcWork.top) as f64).max(240.0);
-        EloRect {
-            x: wx,
-            y: wy,
-            width: ww,
-            height: wh,
-        }
+        overlay_work_area_from_physical(
+            (
+                mi.rcWork.left,
+                mi.rcWork.top,
+                mi.rcWork.right - mi.rcWork.left,
+                mi.rcWork.bottom - mi.rcWork.top,
+            ),
+            windows_monitor_scale(hmon),
+            mon_x,
+            mon_y,
+        )
     } else {
         EloRect {
             x: 0.0,
@@ -3291,6 +3315,24 @@ mod tests {
             "com.apple.Notes"
         ));
         assert!(!integration_bundle_matches("notepad.exe", "calc.exe"));
+    }
+
+    #[test]
+    fn work_area_uses_logical_units_on_scaled_monitors() {
+        // A 150% 3840x2160 monitor right of a 2560-px primary, with a 72-px (physical) taskbar.
+        let (mon_x, mon_y, _, _) =
+            super::physical_to_logical_monitor_rect(2560, 0, 3840, 2160, 1.5);
+        let work = super::overlay_work_area_from_physical((2560, 0, 3840, 2088), 1.5, mon_x, mon_y);
+        assert!(work.x.abs() < 1e-9 && work.y.abs() < 1e-9);
+        assert!((work.width - 2560.0).abs() < 1e-9);
+        assert!((work.height - 1392.0).abs() < 1e-9);
+
+        // A card near the bottom of that monitor must flip above the word instead of using the
+        // physical height (2088), which would leave it running off-screen.
+        let span = rect(300.0, 1330.0, 80.0, 22.0);
+        let pop = compute_popover_rect(span, 246.0, 200.0, work, 8.0);
+        assert!(pop.y + pop.height <= span.y - 8.0);
+        assert!(pop.y + pop.height <= work.y + work.height);
     }
 
     #[test]
