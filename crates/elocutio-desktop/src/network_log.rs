@@ -61,6 +61,8 @@ pub enum RequestKind {
     KeyCheck,
     /// A model-list request.
     ModelList,
+    /// An upstream GitHub release update check.
+    UpdateCheck,
 }
 
 impl RequestKind {
@@ -70,6 +72,7 @@ impl RequestKind {
             RequestKind::Chat => "Chat",
             RequestKind::KeyCheck => "Key check",
             RequestKind::ModelList => "Model list",
+            RequestKind::UpdateCheck => "Update check",
         }
     }
 }

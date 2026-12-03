@@ -136,6 +136,17 @@ pub struct Config {
     /// when automatic enablement would otherwise turn the app on. This is the
     /// control the privacy docs promise for "apps you exclude".
     pub blocklist: Vec<String>,
+    /// UI theme preference: `"system"`, `"light"`, or `"dark"`.
+    pub theme_mode: String,
+}
+
+/// Normalizes a theme preference to `"light"`, `"dark"`, or `"system"`.
+pub fn normalize_theme_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "light" => "light".to_string(),
+        "dark" => "dark".to_string(),
+        _ => "system".to_string(),
+    }
 }
 
 impl Config {
@@ -165,6 +176,7 @@ impl Config {
             widget_anchors: crate::widget_anchor::WidgetAnchors::default(),
             local_only: false,
             blocklist: Vec::new(),
+            theme_mode: "system".to_string(),
         }
     }
 
@@ -509,6 +521,7 @@ impl Config {
             "widget_anchors": self.widget_anchors,
             "local_only": self.local_only,
             "blocklist": self.blocklist,
+            "theme_mode": self.theme_mode,
         }))
     }
 
@@ -562,6 +575,11 @@ impl Config {
                 .unwrap_or_default(),
             local_only: deserialize_optional_field(object, "local_only")?.unwrap_or(false),
             blocklist: deserialize_optional_field(object, "blocklist")?.unwrap_or_default(),
+            theme_mode: normalize_theme_mode(
+                &deserialize_optional_field::<Option<String>>(object, "theme_mode")?
+                    .flatten()
+                    .unwrap_or_else(|| "system".to_string()),
+            ),
         })
     }
 }
