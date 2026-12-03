@@ -16,10 +16,16 @@
     "com.google.Chrome"
   ],
   "writeLadderVerified": ["com.apple.TextEdit", "com.apple.Safari", "com.google.Chrome"],
+  "windowsTargetApps": ["notepad.exe", "chrome.exe", "msedge.exe", "code.exe", "slack.exe"],
+  "windowsOverlaySupported": ["notepad.exe"],
+  "windowsUntestedApps": ["chrome.exe", "msedge.exe", "code.exe", "slack.exe"],
+  "windowsWriteLadderVerified": [],
   "notes": {
     "com.apple.mail": "Compose exposes a text element but never produces usable text-range bounds, so no overlay.",
     "com.google.Chrome": "The Chromium overlay needs the M3 extension. The Accessibility tree may be probed because the highlighter runs in its own process and a watchdog restarts it if a tree walk aborts.",
     "probeAllowed": "Apps whose Accessibility tree may be read. Probing can abort the highlighter for some apps, which is why the highlighter is a separate process with a restart watchdog.",
-    "verification": "Entries in writeLadderVerified are user-reported interactive checks recorded in docs/M0-VERIFICATION.md."
+    "verification": "Entries in writeLadderVerified are user-reported interactive checks recorded in docs/M0-VERIFICATION.md.",
+    "windowsTargetApps": "Initial Windows application targets for Milestone 3.",
+    "windowsUntestedApps": "Windows apps queued for live interactive verification with tauri dev."
   }
 }

@@ -175,10 +175,11 @@ impl Config {
     }
 
     pub fn is_integration_enabled(&self, bundle_id: &str) -> bool {
+        let bundle_id = bundle_id.trim();
         let integrations: &[Integration] = &self.integrations;
-        integrations
-            .iter()
-            .any(|integration| integration.bundle_id == bundle_id && integration.enabled)
+        integrations.iter().any(|integration| {
+            integration.enabled && integration_bundle_matches(&integration.bundle_id, bundle_id)
+        })
     }
 
     /// Whether the app is on the blocklist.
@@ -186,7 +187,10 @@ impl Config {
     /// A blocklisted app is never read, never linted, and never sent to a
     /// provider, even if it is also enabled as an integration.
     pub fn is_blocked(&self, bundle_id: &str) -> bool {
-        self.blocklist.iter().any(|blocked| blocked == bundle_id)
+        let bundle_id = bundle_id.trim();
+        self.blocklist
+            .iter()
+            .any(|blocked| integration_bundle_matches(blocked, bundle_id))
     }
 
     /// Add an app to the blocklist and disable it as an integration.
@@ -198,7 +202,11 @@ impl Config {
         if bundle_id.is_empty() {
             return;
         }
-        if !self.blocklist.iter().any(|blocked| blocked == bundle_id) {
+        if !self
+            .blocklist
+            .iter()
+            .any(|blocked| integration_bundle_matches(blocked, bundle_id))
+        {
             self.blocklist.push(bundle_id.to_string());
             self.blocklist.sort();
         }
@@ -209,7 +217,9 @@ impl Config {
     ///
     /// The app stays disabled; the user re-enables it deliberately.
     pub fn unblock_app(&mut self, bundle_id: &str) {
-        self.blocklist.retain(|blocked| blocked != bundle_id);
+        let bundle_id = bundle_id.trim();
+        self.blocklist
+            .retain(|blocked| !integration_bundle_matches(blocked, bundle_id));
     }
 
     /// Resolves an app's enabled state, registering unknown apps when automatic enablement is on.
@@ -228,7 +238,7 @@ impl Config {
         if let Some(integration) = self
             .integrations
             .iter()
-            .find(|item| item.bundle_id == bundle_id)
+            .find(|item| integration_bundle_matches(&item.bundle_id, bundle_id))
         {
             return integration.enabled;
         }
@@ -245,7 +255,7 @@ impl Config {
             || self
                 .integrations
                 .iter()
-                .any(|item| item.bundle_id == bundle_id)
+                .any(|item| integration_bundle_matches(&item.bundle_id, bundle_id))
         {
             return;
         }
@@ -259,15 +269,17 @@ impl Config {
     }
 
     pub fn remove_integration(&mut self, bundle_id: &str) {
+        let bundle_id = bundle_id.trim();
         self.integrations
-            .retain(|integration| integration.bundle_id != bundle_id);
+            .retain(|integration| !integration_bundle_matches(&integration.bundle_id, bundle_id));
     }
 
     pub fn set_integration_enabled(&mut self, bundle_id: &str, enabled: bool) {
+        let bundle_id = bundle_id.trim();
         if let Some(integration) = self
             .integrations
             .iter_mut()
-            .find(|integration| integration.bundle_id == bundle_id)
+            .find(|integration| integration_bundle_matches(&integration.bundle_id, bundle_id))
         {
             integration.enabled = enabled;
         }
@@ -288,7 +300,31 @@ impl Config {
         }
         changed
     }
+}
 
+pub(crate) fn integration_bundle_matches(configured_id: &str, candidate_id: &str) -> bool {
+    let configured_id = configured_id.trim();
+    let candidate_id = candidate_id.trim();
+    if configured_id.eq_ignore_ascii_case(candidate_id) {
+        return true;
+    }
+    if configured_id.contains(['\\', '/']) || candidate_id.contains(['\\', '/']) {
+        let conf_file = configured_id
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|s| !s.is_empty());
+        let cand_file = candidate_id
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|s| !s.is_empty());
+        if let (Some(cf), Some(cd)) = (conf_file, cand_file) {
+            return cf.eq_ignore_ascii_case(cd);
+        }
+    }
+    false
+}
+
+impl Config {
     pub async fn save_to_system(&self) -> Result<(), Error> {
         #[cfg(test)]
         let folder_path =

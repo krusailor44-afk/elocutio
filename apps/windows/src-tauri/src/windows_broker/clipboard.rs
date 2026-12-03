@@ -400,31 +400,65 @@ pub fn activate_window(window: isize) -> bool {
     false
 }
 
+const MODIFIER_RELEASE_POLLS: usize = 84;
+const MODIFIER_RELEASE_POLL_INTERVAL: Duration = Duration::from_millis(12);
+
 /// Synthesizes `Ctrl+V` in the active foreground window.
 pub fn send_ctrl_v() -> Result<(), String> {
-    wait_for_pointer_and_modifier_release();
+    wait_for_pointer_and_modifier_release()?;
     send_ctrl_chord(VK_V, "Ctrl+V")
 }
 
 /// Synthesizes `Ctrl+A` in the active foreground window.
 pub fn send_ctrl_a() -> Result<(), String> {
-    wait_for_pointer_and_modifier_release();
+    wait_for_pointer_and_modifier_release()?;
     send_ctrl_chord(VK_A, "Ctrl+A")
 }
 
-fn wait_for_pointer_and_modifier_release() {
-    let keys = [
+fn poll_modifier_release<F, G>(
+    max_polls: usize,
+    poll_interval: Duration,
+    mut any_input_down: F,
+    mut non_ctrl_modifier_down: G,
+) -> Result<(), String>
+where
+    F: FnMut() -> bool,
+    G: FnMut() -> bool,
+{
+    for _ in 0..max_polls {
+        if !any_input_down() {
+            return Ok(());
+        }
+        std::thread::sleep(poll_interval);
+    }
+    if non_ctrl_modifier_down() {
+        return Err(
+            "Modifier keys (Alt/Shift/Win) remained held after ~1s; release them before applying the rewrite."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn wait_for_pointer_and_modifier_release() -> Result<(), String> {
+    let all_keys = [
         VK_LBUTTON, VK_RBUTTON, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN, VK_CONTROL,
     ];
-    for _ in 0..8 {
-        let any_down = keys
-            .iter()
-            .any(|&vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0);
-        if !any_down {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(12));
-    }
+    let non_ctrl_modifiers = [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN];
+    poll_modifier_release(
+        MODIFIER_RELEASE_POLLS,
+        MODIFIER_RELEASE_POLL_INTERVAL,
+        || {
+            all_keys
+                .iter()
+                .any(|&vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0)
+        },
+        || {
+            non_ctrl_modifiers
+                .iter()
+                .any(|&vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0)
+        },
+    )
 }
 
 fn keyboard_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
@@ -467,9 +501,10 @@ mod tests {
     use super::{
         CF_BITMAP_ID, CF_DIB_ID, CF_ENHMETAFILE_ID, CF_HDROP_ID, CF_METAFILEPICT_ID, CF_PALETTE_ID,
         CF_TEXT_ID, HISTORY_OPT_OUT_FORMAT, encode_utf16_nul_bytes, is_hglobal_clipboard_format,
-        is_transient_exclusion_format_name, should_restore_clipboard, standard_format_label,
-        store_snapshot_format,
+        is_transient_exclusion_format_name, poll_modifier_release, should_restore_clipboard,
+        standard_format_label, store_snapshot_format,
     };
+    use std::time::Duration;
 
     #[test]
     fn encodes_utf16_clipboard_text_with_nul_terminator() {
@@ -534,5 +569,24 @@ mod tests {
         );
         assert_eq!(items, vec![(13, vec![1, 2])]);
         assert_eq!(markers, vec![(0xC001, 0u32.to_le_bytes().to_vec())]);
+    }
+
+    #[test]
+    fn modifier_release_poll_succeeds_once_keys_release_and_errors_if_held() {
+        let mut checks = 0usize;
+        let ok = poll_modifier_release(
+            5,
+            Duration::from_millis(0),
+            || {
+                checks += 1;
+                checks < 3
+            },
+            || false,
+        );
+        assert!(ok.is_ok());
+        assert_eq!(checks, 3);
+
+        let err = poll_modifier_release(4, Duration::from_millis(0), || true, || true);
+        assert!(err.is_err());
     }
 }

@@ -104,3 +104,5 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
       - name: Audit the macOS app dependency tree
         run: cargo audit --file apps/macos/src-tauri/Cargo.lock
+      - name: Audit the Windows app dependency tree
+        run: cargo audit --file apps/windows/src-tauri/Cargo.lock

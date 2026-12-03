@@ -46,9 +46,50 @@ pub const WRITE_LADDER_VERIFIED: &[&str] = &[
     "com.google.Chrome",
 ];
 
+/// The Windows apps targeted for initial overlay support.
+pub const WINDOWS_TARGET_APPS: &[&str] = &[
+    "notepad.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "code.exe",
+    "slack.exe",
+];
+
+/// The Windows apps currently marked overlay-supported.
+pub const WINDOWS_OVERLAY_SUPPORTED: &[&str] = &["notepad.exe"];
+
+/// The Windows apps queued for interactive verification.
+pub const WINDOWS_UNTESTED_APPS: &[&str] = &["chrome.exe", "msedge.exe", "code.exe", "slack.exe"];
+
+/// The Windows apps where the write path has been verified interactively.
+pub const WINDOWS_WRITE_LADDER_VERIFIED: &[&str] = &[];
+
+fn windows_executable_name(app_name: &str) -> &str {
+    let trimmed = app_name.trim();
+    trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed)
+}
+
+fn windows_app_matches(app_name: &str, list: &[&str]) -> bool {
+    let trimmed = app_name.trim();
+    let exe_name = windows_executable_name(trimmed);
+    list.iter().any(|&target| {
+        trimmed.eq_ignore_ascii_case(target) || exe_name.eq_ignore_ascii_case(target)
+    })
+}
+
+/// Checks whether an app path or filename is recognized as overlay-supported on Windows.
+pub fn windows_overlay_supported(app_name: &str) -> bool {
+    windows_app_matches(app_name, WINDOWS_OVERLAY_SUPPORTED)
+}
+
+/// Checks whether an app path or filename is marked untested on Windows.
+pub fn is_windows_untested(app_name: &str) -> bool {
+    windows_app_matches(app_name, WINDOWS_UNTESTED_APPS)
+}
+
 /// Whether the overlay draws in the given bundle identifier.
 pub fn overlay_supported(bundle_id: &str) -> bool {
-    OVERLAY_SUPPORTED.contains(&bundle_id)
+    OVERLAY_SUPPORTED.contains(&bundle_id) || windows_overlay_supported(bundle_id)
 }
 
 /// Whether the app's Accessibility tree may be probed.

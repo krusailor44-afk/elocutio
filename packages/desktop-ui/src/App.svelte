@@ -78,6 +78,7 @@
     app_bundle_id: string;
     app_name: string;
     field_rect: EloRect | null;
+    work_area?: EloRect | null;
     widget_rect: EloRect | null;
     alerts: EloAlert[];
     tone: string | null;
@@ -286,6 +287,9 @@
   // "Correct the sentence" card: the open correction and its measured height.
   let overlayActiveSentenceFixId = $state<string | null>(null);
   let sentenceCardHeight = $state(0);
+  let miniCardHeight = $state(0);
+  let rewriteCardHeight = $state(0);
+  let fullCardHeight = $state(0);
 
   // The selection a rewrite was started from. The rewrite replaces only that text;
   // null means the rewrite covers the whole field.
@@ -567,25 +571,38 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
 
     const rawW = typeof window !== "undefined" ? window.innerWidth : 1440;
     const rawH = typeof window !== "undefined" ? window.innerHeight : 900;
-    const winW = Math.max(
-      rawW,
-      overlaySnap.field_rect ? overlaySnap.field_rect.x + overlaySnap.field_rect.width + 24 : 0,
-    );
-    const winH = Math.max(
-      rawH,
-      overlaySnap.field_rect ? overlaySnap.field_rect.y + overlaySnap.field_rect.height + 24 : 0,
-    );
+    const workArea: EloRect = overlaySnap.work_area ?? {
+      x: 0,
+      y: 0,
+      width: rawW,
+      height: rawH,
+    };
+
+    const placePopover = (
+      desiredX: number,
+      anchor: EloRect,
+      cardW: number,
+      cardH: number,
+      gap: number,
+      edgePad = 12,
+    ): EloRect => {
+      const minX = workArea.x + edgePad;
+      const maxX = Math.max(minX, workArea.x + workArea.width - cardW - edgePad);
+      const x = Math.max(minX, Math.min(desiredX, maxX));
+      const belowY = anchor.y + anchor.height + gap;
+      const workBottom = workArea.y + workArea.height - edgePad;
+      let y = belowY;
+      if (y + cardH > workBottom) {
+        y = Math.max(workArea.y + edgePad, anchor.y - cardH - gap);
+      }
+      return { x, y, width: cardW, height: cardH };
+    };
 
     if (overlayPopoverMode === "mini" && activeOverlayAlert) {
       const cardW = 246;
-      const cardH = 168;
+      const cardH = miniCardHeight > 0 ? miniCardHeight : 186;
       const anchor = activeOverlayAlert.rect;
-      const x = Math.max(12, Math.min(anchor.x, winW - cardW - 12));
-      let y = anchor.y + anchor.height + 8;
-      if (y + cardH > winH - 16) {
-        y = Math.max(32, anchor.y - cardH - 8);
-      }
-      return { x, y, width: cardW, height: cardH };
+      return placePopover(anchor.x, anchor, cardW, cardH, 8, 12);
     }
 
     if (overlayPopoverMode === "sentence" && activeSentenceFix) {
@@ -595,42 +612,33 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
       const cardH = sentenceCardHeight > 0 ? sentenceCardHeight : estimate;
       const anchor = activeOverlayAlert?.rect;
       if (!anchor) return null;
-      const x = Math.max(12, Math.min(anchor.x - 24, winW - cardW - 12));
-      let y = anchor.y + anchor.height + 8;
-      if (y + cardH > winH - 16) {
-        y = Math.max(32, anchor.y - cardH - 8);
-      }
-      return { x, y, width: cardW, height: cardH };
+      return placePopover(anchor.x - 24, anchor, cardW, cardH, 8, 12);
     }
 
     if (overlayPopoverMode === "rewrite") {
       const cardW = 368;
-      const cardH = rewriteLoading ? 162 : rewritePreview ? 345 : rewriteMoreIdeasOpen ? 412 : 308;
+      const estimate = rewriteLoading
+        ? 162
+        : rewritePreview
+          ? 345
+          : rewriteMoreIdeasOpen
+            ? 412
+            : 308;
+      const cardH = rewriteCardHeight > 0 ? rewriteCardHeight : estimate;
       // A selection rewrite opens under the selection widget, left-aligned with it; a
       // whole-field rewrite opens over the field.
       const anchor = baseWidgetRect ?? overlaySnap.field_rect;
       if (!anchor) return null;
-      const x = Math.max(16, Math.min(anchor.x, winW - cardW - 16));
-      let y = anchor.y + anchor.height + 8;
-      if (y + cardH > winH - 16) {
-        y = Math.max(36, anchor.y - cardH - 8);
-      }
-      return { x, y, width: cardW, height: cardH };
+      return placePopover(anchor.x, anchor, cardW, cardH, 8, 16);
     }
 
     // "full" multi-alert card
     const cardW = 410;
-    const cardH = overlaySnap.alerts.length > 1 ? 370 : 250;
+    const estimate = overlaySnap.alerts.length > 1 ? 370 : 250;
+    const cardH = fullCardHeight > 0 ? fullCardHeight : estimate;
     const anchor = activeOverlayAlert?.rect ?? baseWidgetRect ?? overlaySnap.field_rect;
     if (!anchor) return null;
-
-    const x = Math.max(16, Math.min(anchor.x, winW - cardW - 16));
-
-    let y = anchor.y + anchor.height + 10;
-    if (y + cardH > winH - 20) {
-      y = Math.max(36, anchor.y - cardH - 12);
-    }
-    return { x, y, width: cardW, height: cardH };
+    return placePopover(anchor.x, anchor, cardW, cardH, 10, 16);
   });
 
   // ---------------------------------------------------------------------------
@@ -1046,9 +1054,18 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
     const unlistenOutsidePromise = listen("elo-overlay-outside-click", () => {
       releaseOverlayPromptInput();
       overlayPopoverMode = "closed";
+      overlayHoveredAlertId = null;
       overlayMoreMenuOpen = false;
       overlayTopMenuOpen = false;
       syncOverlayRegions();
+    });
+
+    const unlistenHoverLeavePromise = listen("elo-overlay-hover-leave", () => {
+      if (isWindows && (overlayPopoverMode === "mini" || overlayPopoverMode === "sentence")) {
+        overlayPopoverMode = "closed";
+        overlayHoveredAlertId = null;
+        syncOverlayRegions();
+      }
     });
 
     const unlistenInputReadyPromise = listen("elo-overlay-input-ready", () => {
@@ -1079,6 +1096,7 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
       unlistenPromise.then((unlisten) => unlisten());
       unlistenClickPromise.then((unlisten) => unlisten());
       unlistenOutsidePromise.then((unlisten) => unlisten());
+      unlistenHoverLeavePromise.then((unlisten) => unlisten());
       unlistenInputReadyPromise.then((unlisten) => unlisten());
       unlistenRewriteStatePromise.then((unlisten) => unlisten());
     };
@@ -1138,15 +1156,25 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
 
   function applyOverlaySnapshot(snap: EloOverlaySnapshot) {
     const prevBundle = overlaySnap.app_bundle_id;
+    const prevSourceText = overlaySnap.source_text;
     overlaySnap = snap;
 
     if (!snap.field_active) {
       overlayPopoverMode = "closed";
+      overlayHoveredAlertId = null;
       overlayMoreMenuOpen = false;
       overlayTopMenuOpen = false;
       eloPillHoveredBtn = null;
     } else if (prevBundle !== snap.app_bundle_id) {
       overlayPopoverMode = "closed";
+      overlayHoveredAlertId = null;
+    } else if (
+      isWindows &&
+      prevSourceText !== snap.source_text &&
+      (overlayPopoverMode === "mini" || overlayPopoverMode === "sentence")
+    ) {
+      overlayPopoverMode = "closed";
+      overlayHoveredAlertId = null;
     }
     if (!snap.selection) {
       eloPillHoveredBtn = null;
@@ -2655,6 +2683,7 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
             width: {effectiveCardRect.width}px;
           "
           aria-label="Quick suggestion"
+          bind:offsetHeight={miniCardHeight}
         >
           <div class="mini-headline">
             {shortActionHeadline(
@@ -2770,6 +2799,7 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
       {#if overlayPopoverMode === "rewrite" && effectiveCardRect}
         <section
           class="elo-rewrite-card"
+          bind:offsetHeight={rewriteCardHeight}
           style="
             left: {effectiveCardRect.x}px;
             top: {effectiveCardRect.y}px;
@@ -3008,6 +3038,7 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
       {#if overlayPopoverMode === "full" && effectiveCardRect}
         <section
           class="elo-floating-card"
+          bind:offsetHeight={fullCardHeight}
           style="
             left: {effectiveCardRect.x}px;
             top: {effectiveCardRect.y}px;

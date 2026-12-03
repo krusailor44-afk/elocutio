@@ -52,6 +52,34 @@ impl EloRect {
             && py >= self.y - pad
             && py <= self.y + self.height + pad
     }
+
+    /// Clamps this rectangle within a monitor's boundary or work area, ensuring it never
+    /// overflows beyond `(min_x + padding, min_y + padding)` to `(max_x - padding, max_y - padding)`.
+    pub fn clamp_to_bounds(
+        &self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        padding: f64,
+    ) -> Self {
+        let low_x = min_x + padding;
+        let high_x = (max_x - self.width - padding).max(low_x);
+        let low_y = min_y + padding;
+        let high_y = (max_y - self.height - padding).max(low_y);
+
+        Self {
+            x: clamp_between(self.x, low_x, high_x),
+            y: clamp_between(self.y, low_y, high_y),
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    /// Clamps this rectangle inside a monitor's width and height with a minimum padding from edges.
+    pub fn clamp_to_monitor(&self, mon_w: f64, mon_h: f64, padding: f64) -> Self {
+        self.clamp_to_bounds(0.0, 0.0, mon_w, mon_h, padding)
+    }
 }
 
 /// One replacement option for an alert.
@@ -127,6 +155,8 @@ pub struct EloOverlaySnapshot {
     pub app_bundle_id: String,
     pub app_name: String,
     pub field_rect: Option<EloRect>,
+    #[serde(default)]
+    pub work_area: Option<EloRect>,
     pub widget_rect: Option<EloRect>,
     pub alerts: Vec<EloAlert>,
     pub tone: Option<String>,
@@ -432,6 +462,70 @@ pub fn set_overlay_input_focus(focused: bool) {
                 }
             }
         });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let Some(app) = OVERLAY_APP.get() else {
+            return;
+        };
+        let app_for_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if focused {
+                if let Some(overlay_win) = app_for_main.get_webview_window("elo-overlay") {
+                    remember_windows_input_target();
+                    let _ = overlay_win.set_ignore_cursor_events(false);
+                    IGNORING_CURSOR.store(false, Ordering::Relaxed);
+                    let _ = overlay_win.set_focus();
+                    let _ = app_for_main.emit("elo-overlay-input-ready", true);
+                }
+            } else {
+                if let Some(overlay_win) = app_for_main.get_webview_window("elo-overlay") {
+                    let _ = overlay_win.set_ignore_cursor_events(true);
+                    IGNORING_CURSOR.store(true, Ordering::Relaxed);
+                }
+                // Hand focus back to the app the user was typing in, as macOS does, so their next
+                // keystrokes do not land in the overlay.
+                restore_windows_input_target();
+            }
+        });
+    }
+}
+
+/// The foreground window (outside Elocutio) when the overlay took keyboard focus.
+#[cfg(target_os = "windows")]
+static WINDOWS_INPUT_TARGET: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+
+/// Records the current foreground window so focus can return to it, unless it belongs to
+/// Elocutio itself (the overlay may already hold focus).
+#[cfg(target_os = "windows")]
+fn remember_windows_input_target() {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.0.is_null() {
+        return;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(foreground, Some(&mut pid)) };
+    if pid != 0 && pid != std::process::id() {
+        WINDOWS_INPUT_TARGET.store(foreground.0 as isize, Ordering::SeqCst);
+    }
+}
+
+/// Returns keyboard focus to the window recorded by [`remember_windows_input_target`].
+#[cfg(target_os = "windows")]
+fn restore_windows_input_target() {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SetForegroundWindow};
+
+    let target = WINDOWS_INPUT_TARGET.swap(0, Ordering::SeqCst);
+    if target == 0 {
+        return;
+    }
+    let hwnd = HWND(target as *mut std::ffi::c_void);
+    if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        let _ = unsafe { SetForegroundWindow(hwnd) };
     }
 }
 
@@ -739,10 +833,15 @@ pub fn ensure_overlay_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let _ = window.set_ignore_cursor_events(true);
     IGNORING_CURSOR.store(true, Ordering::Relaxed);
 
-    let _ = window.show();
-
     #[cfg(target_os = "macos")]
-    configure_macos_overlay_nswindow(app, &window, mon_x, mon_y, mon_w, mon_h, main_h);
+    {
+        let _ = window.show();
+        configure_macos_overlay_nswindow(app, &window, mon_x, mon_y, mon_w, mon_h, main_h);
+    }
+    #[cfg(target_os = "windows")]
+    configure_windows_overlay_hwnd(app, &window, mon_x, mon_y, mon_w, mon_h);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = window.show();
 
     Ok(window)
 }
@@ -932,7 +1031,318 @@ fn active_display_quartz_bounds(
     )
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Converts a monitor rectangle in physical pixels to the logical coordinates the Windows broker
+/// reports, which divide physical pixels by the monitor's DPI scale.
+#[cfg(any(target_os = "windows", test))]
+fn physical_to_logical_monitor_rect(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    scale: f64,
+) -> (f64, f64, f64, f64) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    (
+        f64::from(x) / scale,
+        f64::from(y) / scale,
+        f64::from(width) / scale,
+        f64::from(height) / scale,
+    )
+}
+
+/// The monitor the overlay last covered, in logical units (what the rest of the overlay uses)
+/// and physical pixels (what `SetWindowPos` needs).
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+struct WindowsMonitorBounds {
+    logical: (f64, f64, f64, f64),
+    physical: (i32, i32, i32, i32),
+}
+
+#[cfg(target_os = "windows")]
+static LAST_WINDOWS_MONITOR: StdMutex<Option<WindowsMonitorBounds>> = StdMutex::new(None);
+
+/// The DPI scale of a monitor (1.0 at 96 DPI).
+#[cfg(target_os = "windows")]
+fn windows_monitor_scale(hmon: windows::Win32::Graphics::Gdi::HMONITOR) -> f64 {
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+    let _ = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+    if dpi_x > 0 {
+        f64::from(dpi_x) / 96.0
+    } else {
+        1.0
+    }
+}
+
+/// The scale the Windows broker divided field and cursor coordinates by: that of the monitor
+/// holding the foreground window.
+#[cfg(target_os = "windows")]
+fn windows_foreground_scale() -> f64 {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let hmon = unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST) };
+    windows_monitor_scale(hmon)
+}
+
+/// The physical pixel rectangle for overlay bounds produced by `active_display_quartz_bounds`.
+#[cfg(target_os = "windows")]
+fn windows_physical_bounds(mon_x: f64, mon_y: f64, mon_w: f64, mon_h: f64) -> (i32, i32, i32, i32) {
+    let close = |a: f64, b: f64| (a - b).abs() < 0.5;
+    let last = *LAST_WINDOWS_MONITOR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(bounds) = last {
+        let (lx, ly, lw, lh) = bounds.logical;
+        if close(lx, mon_x) && close(ly, mon_y) && close(lw, mon_w) && close(lh, mon_h) {
+            return bounds.physical;
+        }
+    }
+    let scale = windows_foreground_scale();
+    (
+        (mon_x * scale).round() as i32,
+        (mon_y * scale).round() as i32,
+        (mon_w * scale).round() as i32,
+        (mon_h * scale).round() as i32,
+    )
+}
+
+/// The bounds of the monitor holding the target field (or the cursor), in the same logical
+/// units the Windows broker uses for field rectangles and the cursor.
+///
+/// Monitor rectangles from `GetMonitorInfoW` are physical pixels, while the broker divides
+/// physical coordinates by the foreground monitor's DPI scale. Mixing the two misplaces
+/// underlines on any scaled monitor that is not at the desktop origin, so the physical
+/// rectangle is converted here and kept for `SetWindowPos`.
+#[cfg(target_os = "windows")]
+fn active_display_quartz_bounds(
+    app: &AppHandle,
+    target_rect: Option<Rect>,
+    fallback_cursor: Option<egui::Pos2>,
+) -> (f64, f64, f64, f64, f64) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
+
+    let broker_scale = windows_foreground_scale();
+    let to_physical = |value: f64| (value * broker_scale).round() as i32;
+    let pt = if let Some(target) = target_rect {
+        POINT {
+            x: to_physical(target.x + target.width * 0.5),
+            y: to_physical(target.y + target.height * 0.5),
+        }
+    } else if let Some(cursor) = fallback_cursor {
+        POINT {
+            x: to_physical(f64::from(cursor.x)),
+            y: to_physical(f64::from(cursor.y)),
+        }
+    } else {
+        POINT { x: 0, y: 0 }
+    };
+
+    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+        let physical = (
+            mi.rcMonitor.left,
+            mi.rcMonitor.top,
+            (mi.rcMonitor.right - mi.rcMonitor.left).max(1),
+            (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1),
+        );
+        let logical = physical_to_logical_monitor_rect(
+            physical.0,
+            physical.1,
+            physical.2,
+            physical.3,
+            windows_monitor_scale(hmon),
+        );
+        *LAST_WINDOWS_MONITOR
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some(WindowsMonitorBounds { logical, physical });
+        let (lx, ly, lw, lh) = logical;
+        (lx, ly, lw, lh, lh)
+    } else if let Ok(Some(monitor)) = app.primary_monitor() {
+        let scale = monitor.scale_factor().max(1.0);
+        let pos = monitor.position();
+        let size = monitor.size();
+        let w = (f64::from(size.width) / scale).max(800.0);
+        let h = (f64::from(size.height) / scale).max(600.0);
+        (f64::from(pos.x) / scale, f64::from(pos.y) / scale, w, h, h)
+    } else {
+        (0.0, 0.0, 1920.0, 1080.0, 1080.0)
+    }
+}
+
+/// Converts a monitor work area (`rcWork`, physical pixels) into overlay-local logical
+/// coordinates: the same units as `mon_x`/`mon_y` and the alert rectangles.
+#[cfg(any(target_os = "windows", test))]
+fn overlay_work_area_from_physical(
+    work_physical: (i32, i32, i32, i32),
+    scale: f64,
+    mon_x: f64,
+    mon_y: f64,
+) -> EloRect {
+    let (left, top, width, height) = work_physical;
+    let (x, y, w, h) = physical_to_logical_monitor_rect(left, top, width, height, scale);
+    EloRect {
+        x: x - mon_x,
+        y: y - mon_y,
+        width: w.max(320.0),
+        height: h.max(240.0),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn active_display_work_area(
+    target_rect: Option<Rect>,
+    fallback_cursor: Option<egui::Pos2>,
+    mon_x: f64,
+    mon_y: f64,
+    mon_w: f64,
+    mon_h: f64,
+) -> EloRect {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
+
+    // The field rectangle and cursor are logical (physical ÷ the foreground monitor's scale),
+    // so map them back to physical pixels before asking which monitor they are on.
+    let broker_scale = windows_foreground_scale();
+    let to_physical = |value: f64| (value * broker_scale).round() as i32;
+    let pt = if let Some(target) = target_rect {
+        POINT {
+            x: to_physical(target.x + target.width * 0.5),
+            y: to_physical(target.y + target.height * 0.5),
+        }
+    } else if let Some(cursor) = fallback_cursor {
+        POINT {
+            x: to_physical(f64::from(cursor.x)),
+            y: to_physical(f64::from(cursor.y)),
+        }
+    } else {
+        POINT { x: 0, y: 0 }
+    };
+
+    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+        overlay_work_area_from_physical(
+            (
+                mi.rcWork.left,
+                mi.rcWork.top,
+                mi.rcWork.right - mi.rcWork.left,
+                mi.rcWork.bottom - mi.rcWork.top,
+            ),
+            windows_monitor_scale(hmon),
+            mon_x,
+            mon_y,
+        )
+    } else {
+        EloRect {
+            x: 0.0,
+            y: 0.0,
+            width: mon_w,
+            height: mon_h,
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn active_display_work_area(
+    _target_rect: Option<Rect>,
+    _fallback_cursor: Option<egui::Pos2>,
+    _mon_x: f64,
+    _mon_y: f64,
+    mon_w: f64,
+    mon_h: f64,
+) -> EloRect {
+    EloRect {
+        x: 0.0,
+        y: 0.0,
+        width: mon_w,
+        height: mon_h,
+    }
+}
+
+/// Places a hover popover cleanly below `span_rect`, or flips it strictly above `span_rect`
+/// when near the bottom of `work_area`, ensuring zero overlap with the underlined word.
+pub fn compute_popover_rect(
+    span_rect: EloRect,
+    popover_width: f64,
+    popover_height: f64,
+    work_area: EloRect,
+    vertical_gap: f64,
+) -> EloRect {
+    let edge_pad = 12.0;
+    let gap = vertical_gap.max(6.0);
+    let min_x = work_area.x + edge_pad;
+    let max_x = (work_area.x + work_area.width - popover_width - edge_pad).max(min_x);
+    let x = span_rect.x.clamp(min_x, max_x);
+
+    let below_y = span_rect.y + span_rect.height + gap;
+    let work_bottom = work_area.y + work_area.height - edge_pad;
+    let y = if below_y + popover_height <= work_bottom {
+        below_y
+    } else {
+        let min_y = work_area.y + edge_pad;
+        (span_rect.y - popover_height - gap).max(min_y)
+    };
+
+    EloRect {
+        x,
+        y,
+        width: popover_width,
+        height: popover_height,
+    }
+}
+
+/// Whether the polling loop should freeze snapshot updates while the user interacts with the
+/// overlay. On Windows, hovering or viewing a card does not freeze polling so typing in the
+/// active editor can still dismiss the popover immediately; macOS keeps its original freeze.
+fn should_freeze_overlay_snapshot(
+    is_windows: bool,
+    is_dragging: bool,
+    cursor_over_interactive: bool,
+    has_open_card: bool,
+    input_focused: bool,
+) -> bool {
+    if is_windows {
+        is_dragging || input_focused
+    } else {
+        is_dragging || cursor_over_interactive || has_open_card || input_focused
+    }
+}
+
+/// Dismisses any open hover popover when the focused field's text buffer changes (Windows only).
+fn dismiss_popover_on_text_change(
+    is_windows: bool,
+    state: &mut SharedOverlayState,
+    prev_text_hash: Option<u64>,
+    new_text_hash: Option<u64>,
+) -> bool {
+    if is_windows && prev_text_hash.is_some() && new_text_hash != prev_text_hash {
+        state.frontend_card_rect.take().is_some()
+    } else {
+        false
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn active_display_quartz_bounds(
     app: &AppHandle,
     _target_rect: Option<Rect>,
@@ -956,7 +1366,13 @@ fn is_left_mouse_button_down() -> bool {
     unsafe { CGEventSourceButtonState(0, 0) }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn is_left_mouse_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn is_left_mouse_button_down() -> bool {
     false
 }
@@ -1121,7 +1537,149 @@ fn sync_overlay_window_to_display(
     });
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+static PREV_WND_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(target_os = "windows")]
+fn configure_windows_overlay_hwnd(
+    app: &AppHandle,
+    window: &WebviewWindow,
+    mon_x: f64,
+    mon_y: f64,
+    mon_w: f64,
+    mon_h: f64,
+) {
+    let win = window.clone();
+    let (phys_x, phys_y, phys_w, phys_h) = windows_physical_bounds(mon_x, mon_y, mon_w, mon_h);
+    let _ = app.run_on_main_thread(move || {
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CallWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetWindowLongPtrW, GetWindowLongW,
+            HWND_TOPMOST, MA_ACTIVATE, MA_NOACTIVATE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
+            ShowWindow, WM_MOUSEACTIVATE, WNDPROC, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        };
+
+        let Ok(hwnd) = win.hwnd() else {
+            return;
+        };
+
+        unsafe {
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let new_ex_style = ex_style | (WS_EX_NOACTIVATE.0 as i32) | (WS_EX_TOOLWINDOW.0 as i32);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex_style);
+
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                phys_x,
+                phys_y,
+                phys_w,
+                phys_h,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+
+            unsafe extern "system" fn overlay_subclass_proc(
+                hwnd: HWND,
+                msg: u32,
+                wparam: WPARAM,
+                lparam: LPARAM,
+            ) -> LRESULT {
+                if msg == WM_MOUSEACTIVATE {
+                    if OVERLAY_INPUT_FOCUSED.load(Ordering::SeqCst) {
+                        LRESULT(MA_ACTIVATE as isize)
+                    } else {
+                        LRESULT(MA_NOACTIVATE as isize)
+                    }
+                } else {
+                    let prev = PREV_WND_PROC.load(Ordering::Relaxed);
+                    if prev != 0 {
+                        unsafe {
+                            let prev_fn: WNDPROC = std::mem::transmute(prev);
+                            CallWindowProcW(prev_fn, hwnd, msg, wparam, lparam)
+                        }
+                    } else {
+                        unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(
+                                hwnd, msg, wparam, lparam,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Installing the hook twice would store the hook as its own "previous" procedure and
+            // recurse until the stack overflows.
+            let hook = overlay_subclass_proc as *const () as usize as isize;
+            if GetWindowLongPtrW(hwnd, GWLP_WNDPROC) != hook {
+                let old_proc = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hook);
+                PREV_WND_PROC.store(old_proc, Ordering::SeqCst);
+            }
+
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn sync_overlay_window_to_display(
+    app: &AppHandle,
+    mon_x: f64,
+    mon_y: f64,
+    mon_w: f64,
+    mon_h: f64,
+    main_h: f64,
+    force_order_front: bool,
+) {
+    let mut needs_update = force_order_front;
+    {
+        let mut guard = lock_state();
+        let changed = (guard.monitor_origin.0 - mon_x).abs() > 0.5
+            || (guard.monitor_origin.1 - mon_y).abs() > 0.5
+            || (guard.monitor_size.0 - mon_w).abs() > 0.5
+            || (guard.monitor_size.1 - mon_h).abs() > 0.5
+            || (guard.main_display_height - main_h).abs() > 0.5;
+        if changed {
+            guard.monitor_origin = (mon_x, mon_y);
+            guard.monitor_size = (mon_w, mon_h);
+            guard.main_display_height = main_h;
+            needs_update = true;
+            eprintln!("elo overlay display synced: windows=({mon_x}, {mon_y}, {mon_w}x{mon_h})");
+        }
+    }
+
+    if !needs_update {
+        return;
+    }
+
+    let Some(win) = app.get_webview_window("elo-overlay") else {
+        return;
+    };
+    let (phys_x, phys_y, phys_w, phys_h) = windows_physical_bounds(mon_x, mon_y, mon_w, mon_h);
+    let _ = app.run_on_main_thread(move || {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
+        };
+
+        let Ok(hwnd) = win.hwnd() else {
+            return;
+        };
+
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                phys_x,
+                phys_y,
+                phys_w,
+                phys_h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    });
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn sync_overlay_window_to_display(
     _app: &AppHandle,
     mon_x: f64,
@@ -1830,6 +2388,7 @@ fn hit_test(state: &SharedOverlayState, cursor: Option<egui::Pos2>) -> (bool, Op
 fn run_hit_test_loop(app: &AppHandle) {
     let mut prev_mouse_down = false;
     let mut press_origin: Option<(f64, f64)> = None;
+    let mut hover_outside_since: Option<Instant> = None;
 
     loop {
         let idle = !OVERLAY_RUNNING.load(Ordering::Relaxed) || {
@@ -1849,6 +2408,7 @@ fn run_hit_test_loop(app: &AppHandle) {
 
         let mouse_down = is_left_mouse_button_down();
         if cursor_over_interactive && let Some((lx, ly)) = logical_cursor {
+            hover_outside_since = None;
             if mouse_down && !prev_mouse_down {
                 press_origin = Some((lx, ly));
             } else if !mouse_down
@@ -1860,6 +2420,7 @@ fn run_hit_test_loop(app: &AppHandle) {
             }
         } else {
             if mouse_down && !prev_mouse_down {
+                hover_outside_since = None;
                 let had_card = lock_state().frontend_card_rect.take().is_some();
                 if OVERLAY_INPUT_FOCUSED.load(Ordering::Relaxed) {
                     set_overlay_input_focus(false);
@@ -1868,6 +2429,27 @@ fn run_hit_test_loop(app: &AppHandle) {
                     let _ = app.emit("elo-overlay-outside-click", ());
                     request_refresh();
                 }
+            } else if cfg!(target_os = "windows")
+                && !mouse_down
+                && !OVERLAY_INPUT_FOCUSED.load(Ordering::Relaxed)
+            {
+                let has_card = {
+                    let guard = lock_state();
+                    !guard.is_dragging && guard.frontend_card_rect.is_some()
+                };
+                if has_card {
+                    let elapsed = hover_outside_since
+                        .get_or_insert_with(Instant::now)
+                        .elapsed();
+                    if elapsed >= Duration::from_millis(120) {
+                        hover_outside_since = None;
+                        let _ = app.emit("elo-overlay-hover-leave", ());
+                    }
+                } else {
+                    hover_outside_since = None;
+                }
+            } else {
+                hover_outside_since = None;
             }
             if !mouse_down {
                 press_origin = None;
@@ -1892,6 +2474,7 @@ fn run_overlay_loop(
     let mut active_lints: ActiveLints = Vec::new();
     let mut next_poll = Instant::now();
     let mut last_emitted_hash: u64 = 0;
+    let mut last_observed_text_hash: Option<u64> = None;
     let mut cached_linter_state: Option<(
         harper_core::Dialect,
         u64,
@@ -1943,17 +2526,20 @@ fn run_overlay_loop(
             emit_card_command(app, command);
         }
 
-        // While the user is dragging `"elo"`, hovering/clicking `"elo"`, or reviewing an open
-        // suggestion/rewrite card (and hasn't focused the Studio window), keep the snapshot stable
-        // so clicking on the overlay never loses the target text field or closes the card.
+        // Keep the snapshot stable while interacting with the overlay (Windows freezes only while
+        // dragging or typing into the overlay's own rewrite input so editor typing still dismisses
+        // open popovers; macOS retains its original freeze behavior).
         if !force_refresh && !is_studio_window_focused() {
             let interacting = {
                 let guard = lock_state();
                 guard.snapshot.field_active
-                    && (guard.is_dragging
-                        || CURSOR_OVER_INTERACTIVE.load(Ordering::Relaxed)
-                        || guard.frontend_card_rect.is_some()
-                        || OVERLAY_INPUT_FOCUSED.load(Ordering::Relaxed))
+                    && should_freeze_overlay_snapshot(
+                        cfg!(target_os = "windows"),
+                        guard.is_dragging,
+                        CURSOR_OVER_INTERACTIVE.load(Ordering::Relaxed),
+                        guard.frontend_card_rect.is_some(),
+                        OVERLAY_INPUT_FOCUSED.load(Ordering::Relaxed),
+                    )
             };
             if interacting {
                 continue;
@@ -2038,6 +2624,8 @@ fn run_overlay_loop(
         let cursor_pos = broker.cursor_position();
         let (mon_x, mon_y, mon_w, mon_h, main_h) =
             active_display_quartz_bounds(app, raw_field_rect, cursor_pos);
+        let work_area =
+            active_display_work_area(raw_field_rect, cursor_pos, mon_x, mon_y, mon_w, mon_h);
         let app_changed = lock_state().snapshot.app_bundle_id != bundle_id && has_active_field;
         sync_overlay_window_to_display(app, mon_x, mon_y, mon_w, mon_h, main_h, app_changed);
 
@@ -2165,9 +2753,24 @@ fn run_overlay_loop(
             .collect();
 
         let target_pid = broker.focused_pid().unwrap_or(0);
+        let current_text_hash = if has_active_field {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            source_text.hash(&mut hasher);
+            Some(hasher.finish())
+        } else {
+            None
+        };
 
-        let snapshot = {
+        let (snapshot, dismissed_by_typing) = {
             let mut guard = lock_state();
+            let dismissed = !OVERLAY_INPUT_FOCUSED.load(Ordering::Relaxed)
+                && dismiss_popover_on_text_change(
+                    cfg!(target_os = "windows"),
+                    &mut guard,
+                    last_observed_text_hash,
+                    current_text_hash,
+                );
             // The widget shows only while text is selected, just under the selection, and hides
             // when another window covers it.
             let widget_rect = selection
@@ -2191,6 +2794,7 @@ fn run_overlay_loop(
                 app_bundle_id: bundle_id,
                 app_name,
                 field_rect,
+                work_area: Some(work_area),
                 widget_rect,
                 alerts,
                 tone,
@@ -2203,8 +2807,12 @@ fn run_overlay_loop(
                 card_command_seq: guard.snapshot.card_command_seq,
             };
             guard.snapshot = snap.clone();
-            snap
+            (snap, dismissed)
         };
+        last_observed_text_hash = current_text_hash;
+        if dismissed_by_typing {
+            let _ = app.emit("elo-overlay-outside-click", ());
+        }
 
         // Emit update event when snapshot changes
         let state_hash = {
@@ -2617,5 +3225,224 @@ mod tests {
             card_command_name(crate::config::CardCommand::Accept),
             "accept"
         );
+    }
+
+    #[test]
+    fn multi_monitor_rect_clamping_keeps_rect_within_bounds() {
+        let card = rect(100.0, 50.0, 320.0, 180.0);
+        let clamped = card.clamp_to_bounds(0.0, 0.0, 1920.0, 1080.0, 16.0);
+        assert_eq!(clamped, card);
+
+        // Clamping overflow off the right and bottom edges
+        let overflowing = rect(1800.0, 1000.0, 320.0, 180.0);
+        let clamped_overflow = overflowing.clamp_to_bounds(0.0, 0.0, 1920.0, 1080.0, 16.0);
+        assert_eq!(clamped_overflow.x, 1920.0 - 320.0 - 16.0);
+        assert_eq!(clamped_overflow.y, 1080.0 - 180.0 - 16.0);
+        assert_eq!(clamped_overflow.width, 320.0);
+        assert_eq!(clamped_overflow.height, 180.0);
+
+        // Clamping underflow off the left and top edges
+        let underflowing = rect(-100.0, -50.0, 320.0, 180.0);
+        let clamped_underflow = underflowing.clamp_to_bounds(0.0, 0.0, 1920.0, 1080.0, 16.0);
+        assert_eq!(clamped_underflow.x, 16.0);
+        assert_eq!(clamped_underflow.y, 16.0);
+
+        // Clamping on secondary monitor with negative origin
+        let sec_monitor_card = rect(-1000.0, 500.0, 300.0, 200.0);
+        let sec_clamped = sec_monitor_card.clamp_to_bounds(-1920.0, 0.0, 0.0, 1080.0, 16.0);
+        assert_eq!(sec_clamped.x, -1000.0);
+        assert_eq!(sec_clamped.y, 500.0);
+
+        // Overflow on secondary monitor
+        let sec_overflow = rect(100.0, 1200.0, 300.0, 200.0);
+        let sec_overflow_clamped = sec_overflow.clamp_to_bounds(-1920.0, 0.0, 0.0, 1080.0, 16.0);
+        assert_eq!(sec_overflow_clamped.x, 0.0 - 300.0 - 16.0);
+        assert_eq!(sec_overflow_clamped.y, 1080.0 - 200.0 - 16.0);
+    }
+
+    #[test]
+    fn physical_monitor_rects_convert_to_the_brokers_logical_units() {
+        // A 150% monitor to the right of a 2560-px primary: field and cursor coordinates from
+        // the broker are physical / 1.5, so the overlay origin must be too.
+        let (x, y, w, h) = super::physical_to_logical_monitor_rect(2560, 0, 3840, 2160, 1.5);
+        assert_eq!((x, y, w, h), (2560.0 / 1.5, 0.0, 2560.0, 1440.0));
+
+        // A field at physical x = 3000 on that monitor sits 440 physical px (≈293 logical) in.
+        let field_logical_x = 3000.0 / 1.5;
+        assert!((field_logical_x - x - 440.0 / 1.5).abs() < 1e-9);
+
+        // Negative origins (a monitor left of the primary) and bad scales stay sane.
+        assert_eq!(
+            super::physical_to_logical_monitor_rect(-1920, -200, 1920, 1080, 1.25),
+            (-1536.0, -160.0, 1536.0, 864.0)
+        );
+        assert_eq!(
+            super::physical_to_logical_monitor_rect(0, 0, 1920, 1080, 0.0),
+            (0.0, 0.0, 1920.0, 1080.0)
+        );
+        assert_eq!(
+            super::physical_to_logical_monitor_rect(0, 0, 1920, 1080, f64::NAN),
+            (0.0, 0.0, 1920.0, 1080.0)
+        );
+    }
+
+    #[test]
+    fn overlay_state_transitions_clear_card_and_handle_input_focus() {
+        let mut state = active_state();
+        state.frontend_card_rect = Some(rect(200.0, 200.0, 300.0, 150.0));
+        assert!(state.frontend_card_rect.is_some());
+
+        // Simulating dismiss / outside click
+        state.frontend_card_rect = None;
+        assert!(state.frontend_card_rect.is_none());
+
+        // Input focus toggle
+        set_overlay_input_focus(true);
+        assert!(OVERLAY_INPUT_FOCUSED.load(Ordering::SeqCst));
+        set_overlay_input_focus(false);
+        assert!(!OVERLAY_INPUT_FOCUSED.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn windows_curated_apps_and_matrix_lookup_matches_known_targets() {
+        use crate::app_matrix::{is_windows_untested, windows_overlay_supported};
+        use crate::config::integration_bundle_matches;
+
+        // Supported apps
+        assert!(windows_overlay_supported("notepad.exe"));
+        assert!(windows_overlay_supported(
+            r"C:\Windows\System32\notepad.exe"
+        ));
+        assert!(windows_overlay_supported(r"c:\windows\notepad.exe"));
+
+        // Untested apps
+        assert!(is_windows_untested("chrome.exe"));
+        assert!(is_windows_untested(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        ));
+        assert!(is_windows_untested("code.exe"));
+        assert!(is_windows_untested(
+            r"C:\Users\User\AppData\Local\Programs\Microsoft VS Code\Code.exe"
+        ));
+
+        // Unknown app
+        assert!(!windows_overlay_supported("unknown_app_xyz.exe"));
+        assert!(!is_windows_untested("unknown_app_xyz.exe"));
+
+        // Integration bundle matching
+        assert!(integration_bundle_matches(
+            "notepad.exe",
+            r"C:\Windows\System32\notepad.exe"
+        ));
+        assert!(integration_bundle_matches(
+            "chrome.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        ));
+        assert!(integration_bundle_matches(
+            "com.apple.Notes",
+            "com.apple.Notes"
+        ));
+        assert!(!integration_bundle_matches("notepad.exe", "calc.exe"));
+    }
+
+    #[test]
+    fn work_area_uses_logical_units_on_scaled_monitors() {
+        // A 150% 3840x2160 monitor right of a 2560-px primary, with a 72-px (physical) taskbar.
+        let (mon_x, mon_y, _, _) =
+            super::physical_to_logical_monitor_rect(2560, 0, 3840, 2160, 1.5);
+        let work = super::overlay_work_area_from_physical((2560, 0, 3840, 2088), 1.5, mon_x, mon_y);
+        assert!(work.x.abs() < 1e-9 && work.y.abs() < 1e-9);
+        assert!((work.width - 2560.0).abs() < 1e-9);
+        assert!((work.height - 1392.0).abs() < 1e-9);
+
+        // A card near the bottom of that monitor must flip above the word instead of using the
+        // physical height (2088), which would leave it running off-screen.
+        let span = rect(300.0, 1330.0, 80.0, 22.0);
+        let pop = compute_popover_rect(span, 246.0, 200.0, work, 8.0);
+        assert!(pop.y + pop.height <= span.y - 8.0);
+        assert!(pop.y + pop.height <= work.y + work.height);
+    }
+
+    #[test]
+    fn popover_places_below_span_when_room_available() {
+        let work_area = rect(0.0, 0.0, 1920.0, 1032.0);
+        let span = rect(240.0, 300.0, 72.0, 22.0);
+        let pop = compute_popover_rect(span, 246.0, 180.0, work_area, 8.0);
+
+        assert!(pop.y >= span.y + span.height + 8.0);
+        assert!(pop.y + pop.height <= work_area.y + work_area.height - 12.0);
+    }
+
+    #[test]
+    fn popover_flips_strictly_above_span_near_bottom_of_work_area() {
+        let work_area = rect(0.0, 0.0, 1920.0, 1032.0);
+        let span = rect(320.0, 960.0, 84.0, 22.0);
+        let pop = compute_popover_rect(span, 246.0, 200.0, work_area, 8.0);
+
+        assert!(pop.y + pop.height <= span.y - 8.0);
+        assert!(pop.y >= work_area.y + 12.0);
+    }
+
+    #[test]
+    fn popover_clamps_horizontally_within_work_area() {
+        let work_area = rect(0.0, 0.0, 1280.0, 720.0);
+        let span = rect(1220.0, 200.0, 50.0, 22.0);
+        let pop = compute_popover_rect(span, 246.0, 180.0, work_area, 8.0);
+
+        assert!(pop.x + pop.width <= work_area.x + work_area.width - 12.0);
+        assert!(pop.x >= work_area.x + 12.0);
+    }
+
+    #[test]
+    fn snapshot_freeze_allows_typing_detection_only_on_windows() {
+        // Non-Windows (macOS) freezes whenever cursor hovers interactive regions or a card is open.
+        assert!(should_freeze_overlay_snapshot(
+            false, false, true, false, false
+        ));
+        assert!(should_freeze_overlay_snapshot(
+            false, false, false, true, false
+        ));
+        // Windows freezes only when dragging or typing inside the overlay input.
+        assert!(!should_freeze_overlay_snapshot(
+            true, false, true, true, false
+        ));
+        assert!(should_freeze_overlay_snapshot(
+            true, true, false, false, false
+        ));
+        assert!(should_freeze_overlay_snapshot(
+            true, false, false, false, true
+        ));
+    }
+
+    #[test]
+    fn typing_text_change_dismisses_open_popover_on_windows_only() {
+        let mut state = active_state();
+        state.frontend_card_rect = Some(rect(100.0, 200.0, 246.0, 180.0));
+
+        // Non-Windows (macOS) does not auto-dismiss on text change.
+        assert!(!dismiss_popover_on_text_change(
+            false,
+            &mut state,
+            Some(42),
+            Some(99)
+        ));
+        assert!(state.frontend_card_rect.is_some());
+
+        // Windows keeps card when text hash is unchanged, and dismisses when it changes.
+        assert!(!dismiss_popover_on_text_change(
+            true,
+            &mut state,
+            Some(42),
+            Some(42)
+        ));
+        assert!(state.frontend_card_rect.is_some());
+
+        assert!(dismiss_popover_on_text_change(
+            true,
+            &mut state,
+            Some(42),
+            Some(99)
+        ));
+        assert!(state.frontend_card_rect.is_none());
     }
 }

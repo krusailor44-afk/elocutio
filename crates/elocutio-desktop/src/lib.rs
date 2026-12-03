@@ -38,6 +38,11 @@ pub mod os_broker;
 pub mod personalization_db;
 pub mod preview;
 pub mod quality;
+
+#[cfg(all(target_os = "windows", target_env = "msvc"))]
+#[unsafe(link_section = ".drectve")]
+#[used]
+static COMMON_CONTROLS_V6_MANIFEST: [u8; 168] = *b" /MANIFESTDEPENDENCY:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\" ";
 pub mod rect;
 pub mod rewrite;
 mod tray;
