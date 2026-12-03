@@ -1,27 +1,29 @@
 name: Release
 
-# Builds a universal (Apple silicon + Intel) Elocutio.app, packages it as a
-# DMG, and publishes it to a GitHub Release when a version tag is pushed:
+# Builds universal macOS (Apple silicon + Intel) and Windows (x64 NSIS + MSI)
+# installers and publishes them to a GitHub Release when a version tag is pushed:
 #
 #   git tag v0.1.0 && git push origin v0.1.0
 #
-# The tag must match `version` in apps/macos/src-tauri/tauri.conf.json.
+# The tag must match `version` in apps/macos/src-tauri/tauri.conf.json and
+# apps/windows/src-tauri/tauri.conf.json.
 #
-# The DMG is always uploaded as `Elocutio-macOS.dmg`, so the website and README
-# can link to https://github.com/pri-te-sh/elocutio/releases/latest/download/Elocutio-macOS.dmg
-# and always get the newest release.
+# Assets are always uploaded with stable names so the website and README can
+# link to releases/latest/download/... and always get the newest release:
+#   - Elocutio-macOS.dmg
+#   - Elocutio-Windows-setup.exe (NSIS)
+#   - Elocutio-Windows.msi (MSI)
 #
-# Signing: when the Developer ID secrets below are set, Tauri signs the app with
-# Developer ID and notarizes it, and macOS opens it without a warning. Without
-# them the app is ad-hoc signed, and users approve it once in System Settings
-# → Privacy & Security → Open Anyway.
-#
-#   APPLE_CERTIFICATE           base64 of the Developer ID Application .p12
-#   APPLE_CERTIFICATE_PASSWORD  password of that .p12
-#   APPLE_SIGNING_IDENTITY      e.g. "Developer ID Application: Name (TEAMID)"
-#   APPLE_ID                    Apple ID email used for notarization
-#   APPLE_PASSWORD              app-specific password for that Apple ID
-#   APPLE_TEAM_ID               the 10-character team ID
+# Signing:
+# - macOS: when the Apple Developer ID secrets below are set, Tauri signs the
+#   macOS app with Developer ID and notarizes it. Without them the app is ad-hoc
+#   signed, and users approve it once in System Settings -> Privacy & Security ->
+#   Open Anyway.
+# - Windows: when WINDOWS_SIGNING_CERTIFICATE_BASE64 and
+#   WINDOWS_SIGNING_CERTIFICATE_PASSWORD (plus optional
+#   WINDOWS_SIGNING_TIMESTAMP_URL, defaulting to http://timestamp.digicert.com)
+#   are set, the release job Authenticode-signs and verifies both installers
+#   with signtool. Without them, the installers are built unsigned.
 
 on:
   push:
@@ -33,7 +35,7 @@ on:
         required: false
         type: string
       dry_run:
-        description: "Build and package only; attach the DMG to this run instead of publishing a release"
+        description: "Build and package only; attach installers to this run instead of publishing a release"
         required: false
         type: boolean
         default: false
@@ -49,13 +51,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release:
-    name: Build and publish the macOS release
+  release-macos:
+    name: Build macOS release
     runs-on: macos-15
     timeout-minutes: 75
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
       DRY_RUN: ${{ inputs.dry_run || 'false' }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -76,15 +80,17 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Check the tag matches the app version
+        id: version
         run: |
           version="$(node -p "require('./apps/macos/src-tauri/tauri.conf.json').version")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "VERSION=$version" >> "$GITHUB_ENV"
           if [[ "$DRY_RUN" == "true" ]]; then
             echo "Dry run of version $version from $TAG: nothing will be published."
             exit 0
           fi
           if [[ "$TAG" != "v$version" ]]; then
-            echo "::error::Tag $TAG does not match the app version $version in tauri.conf.json"
+            echo "::error::Tag $TAG does not match the app version $version in apps/macos/src-tauri/tauri.conf.json"
             exit 1
           fi
 
@@ -116,8 +122,7 @@ jobs:
             apps/macos/src-tauri/target/universal-apple-darwin/release/bundle/macos/Elocutio.app \
             release/Elocutio-macOS.dmg
 
-      - name: Attach the DMG to this run (dry run)
-        if: env.DRY_RUN == 'true'
+      - name: Upload macOS release artifact
         uses: actions/upload-artifact@v4
         with:
           name: Elocutio-macOS
@@ -126,26 +131,158 @@ jobs:
             release/Elocutio-macOS.dmg.sha256
           retention-days: 7
 
-      - name: Publish the GitHub Release
-        if: env.DRY_RUN != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          sha="$(cut -d' ' -f1 release/Elocutio-macOS.dmg.sha256)"
-          cat > release/notes.md <<EOF
-          **Elocutio $VERSION** for macOS 14 or later, Apple silicon and Intel. Pre-alpha: expect rough edges.
+  release-windows:
+    name: Build Windows release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      DRY_RUN: ${{ inputs.dry_run || 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            crates/elocutio-desktop -> target
+            apps/windows/src-tauri -> target
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install
+        run: pnpm install --frozen-lockfile
 
-          ### Install
-          1. Download **Elocutio-macOS.dmg** below, open it, and drag **Elocutio** to **Applications**.
+      - name: Check the tag matches the Windows app version
+        shell: bash
+        run: |
+          version="$(node -p "require('./apps/windows/src-tauri/tauri.conf.json').version")"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          if [[ "$DRY_RUN" == "true" ]]; then
+            echo "Dry run of Windows version $version from $TAG: nothing will be published."
+            exit 0
+          fi
+          if [[ "$TAG" != "v$version" ]]; then
+            echo "::error::Tag $TAG does not match the app version $version in apps/windows/src-tauri/tauri.conf.json"
+            exit 1
+          fi
+
+      - name: Build Windows installers (NSIS + MSI)
+        working-directory: apps/windows
+        run: pnpm exec tauri build --bundles nsis,msi --ignore-version-mismatches
+
+      - name: Stage Windows release assets and checksums
+        shell: bash
+        run: |
+          mkdir -p release
+          cp "apps/windows/src-tauri/target/release/bundle/nsis/Elocutio_${VERSION}_x64-setup.exe" release/Elocutio-Windows-setup.exe
+          cp "apps/windows/src-tauri/target/release/bundle/msi/Elocutio_${VERSION}_x64_en-US.msi" release/Elocutio-Windows.msi
+
+      - name: Sign Windows installers (Authenticode, optional)
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_BASE64 }}
+          WINDOWS_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_PASSWORD }}
+          WINDOWS_SIGNING_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGNING_TIMESTAMP_URL }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERTIFICATE_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_CERTIFICATE_PASSWORD)) {
+            Write-Host "Windows signing secrets not configured; publishing unsigned installers."
+            exit 0
+          }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            throw "signtool.exe not found in Windows Kits 10"
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "elocutio-signing.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGNING_CERTIFICATE_BASE64))
+          $timestampUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGNING_TIMESTAMP_URL)) { "http://timestamp.digicert.com" } else { $env:WINDOWS_SIGNING_TIMESTAMP_URL }
+          try {
+            foreach ($file in @("release/Elocutio-Windows-setup.exe", "release/Elocutio-Windows.msi")) {
+              & $signtool sign /fd SHA256 /tr $timestampUrl /td SHA256 /f $pfxPath /p $env:WINDOWS_SIGNING_CERTIFICATE_PASSWORD $file
+              if ($LASTEXITCODE -ne 0) { throw "signtool sign failed for $file" }
+              & $signtool verify /pa $file
+              if ($LASTEXITCODE -ne 0) { throw "signtool verify failed for $file" }
+            }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $pfxPath
+          }
+
+      - name: Compute Windows release checksums
+        shell: bash
+        run: |
+          (cd release && sha256sum Elocutio-Windows-setup.exe > Elocutio-Windows-setup.exe.sha256)
+          (cd release && sha256sum Elocutio-Windows.msi > Elocutio-Windows.msi.sha256)
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Elocutio-Windows
+          path: |
+            release/Elocutio-Windows-setup.exe
+            release/Elocutio-Windows-setup.exe.sha256
+            release/Elocutio-Windows.msi
+            release/Elocutio-Windows.msi.sha256
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: [release-macos, release-windows]
+    if: inputs.dry_run != true
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      VERSION: ${{ needs.release-macos.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Create or update GitHub Release
+        run: |
+          mac_sha="$(cut -d' ' -f1 release-artifacts/Elocutio-macOS.dmg.sha256)"
+          win_exe_sha="$(cut -d' ' -f1 release-artifacts/Elocutio-Windows-setup.exe.sha256)"
+          win_msi_sha="$(cut -d' ' -f1 release-artifacts/Elocutio-Windows.msi.sha256)"
+          cat > release-notes.md <<EOF
+          **Elocutio $VERSION** for macOS 14+ (Apple silicon & Intel) and Windows 10/11 (x64). Pre-alpha: expect rough edges.
+
+          ### macOS Install
+          1. Download **Elocutio-macOS.dmg**, open it, and drag **Elocutio** to **Applications**.
           2. Open Elocutio from Applications. If macOS says it cannot verify the app, open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** (once).
           3. Grant **Accessibility** when asked, so Elocutio can read and edit the field you are typing in.
-          4. Optional: add an API key in Elocutio Studio → Privacy & AI, or pick a local model.
 
-          SHA-256 of \`Elocutio-macOS.dmg\`: \`$sha\`
+          ### Windows Install
+          1. Download **Elocutio-Windows-setup.exe** (recommended) or **Elocutio-Windows.msi** and run the installer.
+          2. If **Windows Defender SmartScreen** warns on an unsigned pre-alpha build, click **More info → Run anyway** (once).
+          3. Launch **Elocutio** from the Desktop shortcut or Start menu.
+
+          ### Checksums (SHA-256)
+          - \`Elocutio-macOS.dmg\`: \`$mac_sha\`
+          - \`Elocutio-Windows-setup.exe\`: \`$win_exe_sha\`
+          - \`Elocutio-Windows.msi\`: \`$win_msi_sha\`
           EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release/Elocutio-macOS.dmg release/Elocutio-macOS.dmg.sha256 --clobber
+            gh release upload "$TAG" \
+              release-artifacts/Elocutio-macOS.dmg \
+              release-artifacts/Elocutio-macOS.dmg.sha256 \
+              release-artifacts/Elocutio-Windows-setup.exe \
+              release-artifacts/Elocutio-Windows-setup.exe.sha256 \
+              release-artifacts/Elocutio-Windows.msi \
+              release-artifacts/Elocutio-Windows.msi.sha256 \
+              --clobber
           else
-            gh release create "$TAG" release/Elocutio-macOS.dmg release/Elocutio-macOS.dmg.sha256 \
-              --verify-tag --title "Elocutio $VERSION" --notes-file release/notes.md --generate-notes
+            gh release create "$TAG" \
+              release-artifacts/Elocutio-macOS.dmg \
+              release-artifacts/Elocutio-macOS.dmg.sha256 \
+              release-artifacts/Elocutio-Windows-setup.exe \
+              release-artifacts/Elocutio-Windows-setup.exe.sha256 \
+              release-artifacts/Elocutio-Windows.msi \
+              release-artifacts/Elocutio-Windows.msi.sha256 \
+              --verify-tag --title "Elocutio $VERSION" --notes-file release-notes.md --generate-notes
           fi

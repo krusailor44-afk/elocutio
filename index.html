@@ -8,13 +8,13 @@
     <title>Elocutio · Your voice. Clearly expressed.</title>
     <meta
       name="description"
-      content="Elocutio is a private, open-source writing companion for macOS. Local checks, clear explanations, and rewrites from the model you choose, in your own voice."
+      content="Elocutio is a private, open-source writing companion for macOS and Windows. Local checks, clear explanations, and rewrites from the model you choose, in your own voice."
     />
     <meta property="og:type" content="website" />
     <meta property="og:title" content="Elocutio · Your voice. Clearly expressed." />
     <meta
       property="og:description"
-      content="A private, open-source writing companion for macOS. Bring your own model, or run fully on-device."
+      content="A private, open-source writing companion for macOS and Windows. Bring your own model, or run fully on-device."
     />
     <meta property="og:url" content="https://pri-te-sh.github.io/elocutio/" />
     <meta
@@ -806,8 +806,11 @@
       }
       @media (max-width: 860px) {
         .split {
-          grid-template-columns: 1fr;
+          grid-template-columns: minmax(0, 1fr);
         }
+      }
+      .split > * {
+        min-width: 0;
       }
       .split .section-head {
         margin-bottom: 0;
@@ -1434,6 +1437,38 @@
         display: grid;
         place-items: center;
       }
+      .os-tabs {
+        display: inline-flex;
+        gap: 6px;
+        margin-top: 24px;
+        padding: 4px;
+        border-radius: 999px;
+        background: var(--paper);
+        border: 1px solid var(--line);
+      }
+      .os-tab {
+        all: unset;
+        cursor: pointer;
+        padding: 7px 16px;
+        border-radius: 999px;
+        font-size: 14px;
+        font-weight: 500;
+        color: var(--text-2);
+        transition:
+          background 0.15s,
+          color 0.15s;
+      }
+      .os-tab[aria-selected="true"] {
+        background: var(--indigo);
+        color: var(--white);
+      }
+      .os-tab:focus-visible {
+        outline: 2px solid var(--indigo);
+        outline-offset: 2px;
+      }
+      .os-panel[hidden] {
+        display: none;
+      }
       .install-steps b {
         color: var(--ink);
         font-weight: 600;
@@ -1602,15 +1637,18 @@
       <section class="hero">
         <div class="wrap">
           <div>
-            <span class="pill"><span class="dot"></span>Open source · macOS 14+ · Pre-alpha</span>
+            <span class="pill"
+              ><span class="dot"></span>Open source · macOS &amp; Windows · Pre-alpha</span
+            >
             <h1>Your voice.<br /><span>Clearly expressed.</span></h1>
             <p class="lede">
-              Elocutio is a private writing companion for your Mac. It suggests clearer, more
+              Elocutio is a private writing companion for your desktop. It suggests clearer, more
               correct wording in the apps you already use, explains every edit, and rewrites with
               the model you choose, in a voice that still sounds like you.
             </p>
             <div class="hero-cta">
               <a
+                id="hero-primary-dl"
                 class="btn btn-primary"
                 href="https://github.com/pri-te-sh/elocutio/releases/latest/download/Elocutio-macOS.dmg"
               >
@@ -1625,7 +1663,14 @@
                 >
                   <path d="M10 3v10M5.5 8.5 10 13l4.5-4.5M4 16.5h12" />
                 </svg>
-                Download for Mac
+                <span class="dl-label">Download for Mac</span>
+              </a>
+              <a
+                id="hero-secondary-dl"
+                class="btn btn-ghost"
+                href="https://github.com/pri-te-sh/elocutio/releases"
+              >
+                <span class="dl-label">Download for Windows</span>
               </a>
               <a class="btn btn-ghost" href="#tour">
                 <svg viewBox="0 0 20 20" aria-hidden="true" fill="currentColor">
@@ -1637,7 +1682,7 @@
               </a>
             </div>
             <p class="hero-meta">
-              Free and open source · macOS 14+ · Apple silicon and Intel ·
+              Free and open source · macOS 14+ &amp; Windows 10/11 ·
               <a href="#start">Install guide</a>
             </p>
           </div>
@@ -1748,8 +1793,8 @@
               <span class="step-num">01</span>
               <h3>Catch</h3>
               <p>
-                Spelling, grammar, and punctuation are checked on your Mac in under 10&nbsp;ms. No
-                network, no waiting.
+                Spelling, grammar, and punctuation are checked on your device in under 10&nbsp;ms.
+                No network, no waiting.
               </p>
               <div class="step-fig">
                 <div class="fig" aria-hidden="true">
@@ -1842,7 +1887,8 @@
             </ul>
             <p class="footnote">
               Turn it on or off per app. Coverage grows app by app; a Chrome and Edge extension is
-              next. Google Docs isn’t supported because it draws text on a canvas macOS can’t read.
+              next. Google Docs isn’t supported because it draws text on a canvas desktop
+              accessibility APIs can’t read.
             </p>
           </div>
         </div>
@@ -1956,7 +2002,9 @@
             </p>
             <ul class="ticks">
               <li>Both switches are off until you turn them on.</li>
-              <li>Samples are analyzed on your Mac and discarded. Only the style card is kept.</li>
+              <li>
+                Samples are analyzed on your device and discarded. Only the style card is kept.
+              </li>
               <li>A copy guard refuses any rewrite that repeats your samples back to you.</li>
               <li>Delete the profile and everything it learned goes with it.</li>
             </ul>
@@ -2002,7 +2050,7 @@
             <h2 id="models-title">Your model. Your key. Your bill.</h2>
             <p>
               Pick a provider and a model, paste your key, and pay that provider directly. No
-              subscription, no credits, no markup. Or keep everything on your Mac.
+              subscription, no credits, no markup. Or keep everything on your device.
             </p>
           </div>
           <div class="providers">
@@ -2012,7 +2060,9 @@
             <div class="provider"><b>OpenAI</b><span>Cloud</span></div>
             <div class="provider"><b>Groq</b><span>Cloud · fast inference</span></div>
             <div class="provider"><b>Ollama Cloud</b><span>Cloud</span></div>
-            <div class="provider local"><b>Ollama</b><span>On your Mac · nothing leaves</span></div>
+            <div class="provider local">
+              <b>Ollama</b><span>On your device · nothing leaves</span>
+            </div>
             <div class="provider local">
               <b>Apple Foundation Models</b><span>On your Mac · nothing leaves</span>
             </div>
@@ -2050,8 +2100,11 @@
               <p>To the provider you picked, when you ask. In local mode, nowhere at all.</p>
             </div>
             <div class="fact">
-              <h3>Keys stay on your Mac</h3>
-              <p>Stored in the macOS Keychain and encrypted in a local database.</p>
+              <h3>Keys stay on your device</h3>
+              <p>
+                Stored in your OS keychain (macOS Keychain or Windows Credential Manager) and
+                encrypted in a local database.
+              </p>
             </div>
             <div class="fact">
               <h3>No telemetry</h3>
@@ -2101,7 +2154,7 @@
               <tr>
                 <td>Your text</td>
                 <td>Sent to the vendor’s cloud</td>
-                <td>Sent only to the provider you choose, or kept on your Mac</td>
+                <td>Sent only to the provider you choose, or kept on your device</td>
               </tr>
               <tr>
                 <td>The model</td>
@@ -2140,8 +2193,8 @@
             <p class="eyebrow">Roadmap</p>
             <h2 id="roadmap-title">Early, and honest about it.</h2>
             <p>
-              Elocutio is pre-alpha. The macOS app builds and runs today; there is no signed release
-              yet, and things will change.
+              Elocutio is pre-alpha. Both the macOS and Windows apps build and run today; there is
+              no signed release yet, and things will change.
             </p>
           </div>
           <ol class="timeline">
@@ -2182,9 +2235,9 @@
             </li>
           </ol>
           <div class="platforms">
-            <span class="chip"><b>macOS</b> · first</span>
+            <span class="chip"><b>macOS</b> · available</span>
+            <span class="chip"><b>Windows</b> · available</span>
             <span class="chip">Chrome &amp; Edge · next</span>
-            <span class="chip">Windows · after v1</span>
             <span class="chip">iOS · planned</span>
             <span class="chip">Android · planned</span>
           </div>
@@ -2198,11 +2251,12 @@
             <p class="eyebrow">Get started</p>
             <h2 id="start-title">Download Elocutio.</h2>
             <p>
-              One download for Apple silicon and Intel Macs. Drag it to Applications, open it, and
-              it lives in your menu bar.
+              Installers for macOS (Apple silicon &amp; Intel) and Windows 10/11 (x64). Pick your
+              platform below or build from source.
             </p>
             <div class="hero-cta">
               <a
+                id="start-primary-dl"
                 class="btn btn-primary"
                 href="https://github.com/pri-te-sh/elocutio/releases/latest/download/Elocutio-macOS.dmg"
               >
@@ -2217,37 +2271,109 @@
                 >
                   <path d="M10 3v10M5.5 8.5 10 13l4.5-4.5M4 16.5h12" />
                 </svg>
-                Download for Mac
+                <span class="dl-label">Download for Mac</span>
+              </a>
+              <a
+                id="start-secondary-dl"
+                class="btn btn-ghost"
+                href="https://github.com/pri-te-sh/elocutio/releases"
+              >
+                <span class="dl-label">Download for Windows</span>
               </a>
               <a class="btn btn-ghost" href="https://github.com/pri-te-sh/elocutio/releases">
                 All releases
               </a>
             </div>
-            <ol class="install-steps">
-              <li><b>Open the download</b> and drag Elocutio to Applications.</li>
-              <li>
-                <b>Open Elocutio.</b> Pre-alpha builds aren’t notarized yet, so if macOS says it
-                can’t verify the app, open System Settings → Privacy &amp; Security and click
-                <b>Open Anyway</b>. You only do this once.
-              </li>
-              <li>
-                <b>Allow Accessibility</b> when asked, so Elocutio can read the field you’re writing
-                in.
-              </li>
-              <li>
-                <b>Choose a model:</b> add an API key, or use Ollama or Apple’s on-device model.
-              </li>
-            </ol>
-            <ul class="reqs">
-              <li><span>macOS</span><b>14 Sonoma or later</b></li>
-              <li><span>Mac</span><b>Apple silicon or Intel</b></li>
-              <li><span>A model</span><b>An API key, or a local model</b></li>
-            </ul>
+            <p class="footnote">
+              Windows also ships an
+              <a href="https://github.com/pri-te-sh/elocutio/releases">MSI installer</a>
+              alongside the recommended NSIS setup <code>.exe</code>.
+            </p>
+
+            <div class="os-tabs" role="tablist" aria-label="Install instructions by platform">
+              <button
+                type="button"
+                class="os-tab"
+                id="os-tab-macos"
+                role="tab"
+                aria-selected="true"
+                aria-controls="os-panel-macos"
+              >
+                macOS
+              </button>
+              <button
+                type="button"
+                class="os-tab"
+                id="os-tab-windows"
+                role="tab"
+                aria-selected="false"
+                aria-controls="os-panel-windows"
+              >
+                Windows
+              </button>
+            </div>
+
+            <div
+              id="os-panel-macos"
+              class="os-panel"
+              role="tabpanel"
+              aria-labelledby="os-tab-macos"
+            >
+              <ol class="install-steps">
+                <li><b>Open the download</b> and drag Elocutio to Applications.</li>
+                <li>
+                  <b>Open Elocutio.</b> Pre-alpha builds aren’t notarized yet, so if macOS says it
+                  can’t verify the app, open System Settings → Privacy &amp; Security and click
+                  <b>Open Anyway</b>. You only do this once.
+                </li>
+                <li>
+                  <b>Allow Accessibility</b> when asked, so Elocutio can read the field you’re
+                  writing in.
+                </li>
+                <li>
+                  <b>Choose a model:</b> add an API key, or use Ollama or Apple’s on-device model.
+                </li>
+              </ol>
+              <ul class="reqs">
+                <li><span>macOS</span><b>14 Sonoma or later</b></li>
+                <li><span>Mac</span><b>Apple silicon or Intel</b></li>
+                <li><span>A model</span><b>An API key, or a local model</b></li>
+              </ul>
+            </div>
+
+            <div
+              id="os-panel-windows"
+              class="os-panel"
+              role="tabpanel"
+              aria-labelledby="os-tab-windows"
+              hidden
+            >
+              <ol class="install-steps">
+                <li>
+                  <b>Run the installer</b> (<code>Elocutio-Windows-setup.exe</code> or the
+                  <code>.msi</code> package).
+                </li>
+                <li>
+                  <b>Approve SmartScreen once.</b> Pre-alpha builds aren’t Authenticode-signed yet,
+                  so if Windows Defender SmartScreen warns you, click <b>More info → Run anyway</b>.
+                </li>
+                <li>
+                  <b>Start writing.</b> Launch Elocutio from the Desktop shortcut or system tray —
+                  UI Automation works out of the box across Notepad, Word, Outlook, and Chrome.
+                </li>
+                <li><b>Choose a model:</b> add an API key, or use Ollama on your device.</li>
+              </ol>
+              <ul class="reqs">
+                <li><span>Windows</span><b>10 or 11 (64-bit)</b></li>
+                <li><span>Runtime</span><b>Microsoft Edge WebView2</b></li>
+                <li><span>A model</span><b>An API key, or a local model</b></li>
+              </ul>
+            </div>
           </div>
           <div>
             <div class="terminal">
               <div class="terminal-bar">
-                <span>Or build it from source</span>
+                <span id="build-cmd-label">Or build it from source (macOS)</span>
                 <button class="copy" id="copy" aria-label="Copy commands">Copy</button>
               </div>
               <pre
@@ -2257,9 +2383,10 @@
 <span class="p">$ </span>./scripts/bootstrap.sh
 <span class="p">$ </span>just macos-dev</pre>
             </div>
-            <p class="footnote">
-              Building needs the Xcode Command Line Tools, Rust, Node 22+, pnpm, and
-              <code>just</code>.
+            <p class="footnote" id="build-prereqs">
+              Building on macOS needs the Xcode Command Line Tools, Rust, Node 22+, pnpm, and
+              <code>just</code>. On Windows, install VS Build Tools (C++), Rust, Node 22+, and pnpm,
+              then run <code>cd apps/windows &amp;&amp; pnpm exec tauri build --bundles nsis</code>.
             </p>
           </div>
         </div>
@@ -2475,7 +2602,7 @@
           [
             "screen-apps",
             "Apps.",
-            "Choose which Mac apps show underlines and the elo companion.",
+            "Choose which apps show underlines and the elo companion.",
             "Apps view: per-app toggles for Notes, Safari, TextEdit, Slack, Mail, VS Code, Linear, Notion",
           ],
           [
@@ -2534,6 +2661,74 @@
           }
           setTimeout(() => ($("copy").textContent = "Copy"), 1600);
         });
+
+        // ---------- Platform OS Detection & Install Tabs ----------
+        const MAC_URL =
+          "https://github.com/pri-te-sh/elocutio/releases/latest/download/Elocutio-macOS.dmg";
+        // Flip to `true` once a GitHub Release attaches Elocutio-Windows-setup.exe / .msi.
+        const WINDOWS_RELEASE_READY = false;
+        const WIN_URL = WINDOWS_RELEASE_READY
+          ? "https://github.com/pri-te-sh/elocutio/releases/latest/download/Elocutio-Windows-setup.exe"
+          : "https://github.com/pri-te-sh/elocutio/releases";
+
+        function detectPreferredOs() {
+          const override = new URLSearchParams(location.search).get("os");
+          if (override === "windows" || override === "macos") return override;
+          const uaPlatform = navigator.userAgentData && navigator.userAgentData.platform;
+          const hint = (
+            uaPlatform ||
+            navigator.platform ||
+            navigator.userAgent ||
+            ""
+          ).toLowerCase();
+          return hint.includes("win") ? "windows" : "macos";
+        }
+
+        function applyDownloadOrder(os) {
+          const isWin = os === "windows";
+          const pairs = [
+            [$("hero-primary-dl"), $("hero-secondary-dl")],
+            [$("start-primary-dl"), $("start-secondary-dl")],
+          ];
+          pairs.forEach(([primary, secondary]) => {
+            if (!primary || !secondary) return;
+            primary.href = isWin ? WIN_URL : MAC_URL;
+            primary.querySelector(".dl-label").textContent = isWin
+              ? "Download for Windows"
+              : "Download for Mac";
+            secondary.href = isWin ? MAC_URL : WIN_URL;
+            secondary.querySelector(".dl-label").textContent = isWin
+              ? "Download for Mac"
+              : "Download for Windows";
+          });
+        }
+
+        function selectOsTab(os) {
+          const isWin = os === "windows";
+          $("os-tab-macos").setAttribute("aria-selected", String(!isWin));
+          $("os-tab-windows").setAttribute("aria-selected", String(isWin));
+          $("os-panel-macos").hidden = isWin;
+          $("os-panel-windows").hidden = !isWin;
+          $("build-cmd-label").textContent = isWin
+            ? "Or build it from source (Windows)"
+            : "Or build it from source (macOS)";
+          $("cmds").innerHTML = isWin
+            ? '<span class="p">&gt; </span>git clone https://github.com/pri-te-sh/elocutio.git\n' +
+              '<span class="p">&gt; </span>cd elocutio\n' +
+              '<span class="p">&gt; </span>pnpm install --frozen-lockfile\n' +
+              '<span class="p">&gt; </span>cd apps/windows &amp;&amp; pnpm exec tauri build --bundles nsis'
+            : '<span class="p">$ </span>git clone https://github.com/pri-te-sh/elocutio.git\n' +
+              '<span class="p">$ </span>cd elocutio\n' +
+              '<span class="p">$ </span>./scripts/bootstrap.sh\n' +
+              '<span class="p">$ </span>just macos-dev';
+        }
+
+        const detectedOs = detectPreferredOs();
+        applyDownloadOrder(detectedOs);
+        selectOsTab(detectedOs);
+
+        $("os-tab-macos").addEventListener("click", () => selectOsTab("macos"));
+        $("os-tab-windows").addEventListener("click", () => selectOsTab("windows"));
       })();
     </script>
   </body>
