@@ -167,6 +167,12 @@ pub trait OsBroker {
         None
     }
 
+    /// Screen bounds `(window_key, frame, is_os_moving)` of the active target window for drag/resize
+    /// overlay suppression.
+    fn active_target_window_frame(&self) -> Option<(isize, crate::rect::Rect, bool)> {
+        None
+    }
+
     /// Whether the platform broker itself records the accepted edit in `crate::voice` once applied.
     fn records_accepted_edit_on_apply(&self) -> bool {
         false
@@ -254,7 +260,7 @@ pub fn verify_paste_result(
     expected.push_str(&before[..start]);
     expected.push_str(replacement);
     expected.push_str(&before[end..]);
-    expected == after
+    texts_match_normalized(&expected, after)
 }
 
 fn selection_byte_range(
@@ -375,12 +381,34 @@ pub fn apply_char_span_to_text(
     Some((updated, original, live_start, live_end))
 }
 
-/// Compares field text while ignoring CRLF vs LF line-ending differences across UI controls.
+/// Normalizes Windows `\r\n` and standalone `\r` (Microsoft Word) line breaks to `\n`.
+pub fn normalize_windows_newlines(raw: &str) -> String {
+    if !raw.contains('\r') {
+        return raw.to_string();
+    }
+    raw.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Compares field text while ignoring CRLF / CR vs LF line-ending differences across UI controls
+/// (such as Windows Edit `\r\n`, Word/RichEdit `\r`, and standard `\n`).
 pub fn texts_match_normalized(expected: &str, actual: &str) -> bool {
     if expected == actual {
         return true;
     }
-    expected.replace("\r\n", "\n") == actual.replace("\r\n", "\n")
+    normalize_windows_newlines(expected) == normalize_windows_newlines(actual)
+}
+
+/// Compares expected vs observed field text for write read-back verification, also tolerating
+/// NBSP/space equivalence and a single trailing paragraph break appended by Windows UIA `TextPattern`
+/// `DocumentRange` (e.g. Win11 Notepad `RichEditD2DPT`).
+pub fn texts_match_for_write_readback(expected: &str, actual: &str) -> bool {
+    if texts_match_normalized(expected, actual) {
+        return true;
+    }
+    let norm = |s: &str| normalize_windows_newlines(s).replace('\u{00A0}', " ");
+    let e = norm(expected);
+    let a = norm(actual);
+    e == a || (!e.ends_with('\n') && a.trim_end_matches('\n') == e)
 }
 
 #[cfg(test)]
@@ -524,11 +552,32 @@ mod paste_verification_tests {
             "hello  world"
         ));
     }
+
+    #[test]
+    fn normalizes_word_cr_only_endings_in_paste_readback() {
+        assert!(verify_paste_result(
+            "first tehre\rsecond",
+            "first tehre",
+            Some((0, 11)),
+            "first there",
+            "first there\rsecond"
+        ));
+        assert!(verify_paste_result(
+            "first tehre\rsecond",
+            "tehre\rsecond",
+            None,
+            "there\nsecond",
+            "first there\rsecond"
+        ));
+    }
 }
 
 #[cfg(test)]
 mod span_replacement_tests {
-    use super::{apply_char_span_to_text, char_span_to_utf16, texts_match_normalized};
+    use super::{
+        apply_char_span_to_text, char_span_to_utf16, normalize_windows_newlines,
+        texts_match_for_write_readback, texts_match_normalized,
+    };
 
     #[test]
     fn applies_exact_and_shifted_span_edits() {
@@ -565,7 +614,18 @@ mod span_replacement_tests {
     fn converts_unicode_char_spans_to_utf16_and_normalizes_newlines() {
         let chars: Vec<char> = "😀 tehre".chars().collect();
         assert_eq!(char_span_to_utf16(&chars, 2, 7), (3, 5));
+        assert_eq!(
+            normalize_windows_newlines("Sincerely,\r\rTheir\r\nThere\n"),
+            "Sincerely,\n\nTheir\nThere\n"
+        );
+        assert!(!normalize_windows_newlines("Sincerely,\r\rTheir").contains('\r'));
         assert!(texts_match_normalized("line1\nline2", "line1\r\nline2"));
+        assert!(texts_match_normalized("line1\nline2", "line1\rline2"));
+        assert!(texts_match_normalized("line1\rline2", "line1\r\nline2"));
         assert!(!texts_match_normalized("line1\nline2", "line1\nother"));
+        assert!(texts_match_for_write_readback(
+            "worked on notepad",
+            "worked\u{00A0}on notepad\r"
+        ));
     }
 }

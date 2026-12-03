@@ -6,7 +6,35 @@ pub struct Integration {
     pub enabled: bool,
 }
 
+const WINDOWS_DEFAULT_IGNORED_EXES: &[&str] = &[
+    "searchhost",
+    "shellexperiencehost",
+    "startmenuexperiencehost",
+    "windowsterminal",
+    "explorer",
+];
+
 impl Integration {
+    /// Returns `true` for Windows shell/system executables that should not be auto-added or
+    /// monitored by default (for example `SearchHost.exe`, `ShellExperienceHost.exe`,
+    /// `StartMenuExperienceHost.exe`, `WindowsTerminal.exe`, and `explorer.exe`).
+    pub fn is_default_ignored(bundle_id: &str) -> bool {
+        let trimmed = bundle_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let file_name = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+        let lower = file_name.to_ascii_lowercase();
+        let stem = if let Some(stripped) = lower.strip_suffix(".exe") {
+            stripped
+        } else if !lower.contains('.') {
+            lower.as_str()
+        } else {
+            return false;
+        };
+        WINDOWS_DEFAULT_IGNORED_EXES.contains(&stem)
+    }
+
     pub fn curated_integrations() -> Vec<Self> {
         #[cfg(target_os = "macos")]
         let integrations = [

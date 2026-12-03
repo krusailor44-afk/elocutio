@@ -1468,6 +1468,9 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
 
   async function addOverlayWordToDictionary(word: string, alertId: string) {
     overlayMoreMenuOpen = false;
+    if (overlayPopoverMode === "mini") {
+      overlayPopoverMode = "closed";
+    }
     try {
       await invoke("add_to_dictionary", { word });
       await invoke("dismiss_elo_alert", { alertId });
@@ -2705,6 +2708,26 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
                 </span>
               </button>
             {/each}
+          {/if}
+
+          {#if canAddToLexicon(activeOverlayAlert.original, activeOverlayAlert.subcategory)}
+            <button
+              type="button"
+              class="mini-action-row"
+              onclick={() =>
+                addOverlayWordToDictionary(activeOverlayAlert.original, activeOverlayAlert.id)}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+                <path
+                  d="M12 5V19M5 12H19"
+                  stroke="#64687a"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+              <span>Add "{activeOverlayAlert.original}" to dictionary</span>
+            </button>
           {/if}
 
           <button
@@ -4671,7 +4694,7 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
                 </label>
               </div>
 
-              {#if axStatus !== "Granted"}
+              {#if !isWindows && axStatus !== "Granted"}
                 <div class="ax-inline-strip">
                   <div class="ax-strip-left">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">

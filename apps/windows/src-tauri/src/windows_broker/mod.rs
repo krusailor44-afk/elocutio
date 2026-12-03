@@ -2,6 +2,7 @@ use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{collections::BTreeMap, mem::size_of};
@@ -17,7 +18,7 @@ use elocutio_desktop::{
     rect::{ActionableLint, Rect},
 };
 use harper_core::linting::{Lint, Suggestion};
-use windows::Win32::Foundation::{CloseHandle, HWND, POINT};
+use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -25,7 +26,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     GUI_INMOVESIZE, GUITHREADINFO, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindowThreadProcessId,
+    GetWindowRect, GetWindowThreadProcessId,
 };
 use windows::core::{PWSTR, Result as WindowsResult};
 use wintheon::file::{IconSize, Priority};
@@ -40,8 +41,64 @@ use automation_service::{
 };
 
 const MAX_AUTO_LINT_BYTES: usize = 16_000;
-const PASTE_READBACK_POLLS: usize = 6;
-const PASTE_READBACK_INTERVAL: Duration = Duration::from_millis(30);
+const PASTE_READBACK_POLLS: usize = 10;
+const PASTE_READBACK_INTERVAL: Duration = Duration::from_millis(35);
+
+/// Last valid external (non-Elocutio, non-overlay) target window observed on Windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastFocusedTarget {
+    pub hwnd: isize,
+    pub pid: i32,
+    pub bundle_id: String,
+}
+
+/// Caches the most recent non-Elocutio foreground target so hovering or clicking Elocutio's
+/// overlay or Studio never drops accessibility reads or write-backs.
+#[derive(Debug, Default, Clone)]
+pub struct TargetFocusTracker {
+    last_focused: Option<LastFocusedTarget>,
+}
+
+impl TargetFocusTracker {
+    pub fn record_if_external(
+        &mut self,
+        hwnd: isize,
+        pid: u32,
+        bundle_id: &str,
+        own_pid: u32,
+        is_elocutio: impl Fn(&str) -> bool,
+    ) -> Option<&LastFocusedTarget> {
+        let trimmed = bundle_id.trim();
+        if hwnd == 0 || pid == 0 || pid == own_pid || trimmed.is_empty() || is_elocutio(trimmed) {
+            return None;
+        }
+        self.last_focused = Some(LastFocusedTarget {
+            hwnd,
+            pid: i32::try_from(pid).unwrap_or(0),
+            bundle_id: trimmed.to_string(),
+        });
+        self.last_focused.as_ref()
+    }
+
+    pub fn resolve(
+        &mut self,
+        current: Option<(isize, u32, &str)>,
+        own_pid: u32,
+        is_elocutio: impl Fn(&str) -> bool,
+    ) -> Option<LastFocusedTarget> {
+        if let Some((hwnd, pid, bundle_id)) = current
+            && let Some(updated) =
+                self.record_if_external(hwnd, pid, bundle_id, own_pid, is_elocutio)
+        {
+            return Some(updated.clone());
+        }
+        self.last_focused.clone()
+    }
+
+    pub fn current(&self) -> Option<&LastFocusedTarget> {
+        self.last_focused.as_ref()
+    }
+}
 
 /// The cursor position in logical pixels, or `None` when Windows will not report it (for
 /// example on the secure desktop).
@@ -66,8 +123,7 @@ pub struct WindowsBroker {
     active_field_rect: Option<Rect>,
     active_field_text: Option<String>,
     active_selection: Option<FieldSelection>,
-    last_focused_pid: Option<i32>,
-    last_focused_bundle_id: Option<String>,
+    last_focused: TargetFocusTracker,
 }
 
 impl WindowsBroker {
@@ -82,8 +138,7 @@ impl WindowsBroker {
             active_field_rect: None,
             active_field_text: None,
             active_selection: None,
-            last_focused_pid: None,
-            last_focused_bundle_id: None,
+            last_focused: TargetFocusTracker::default(),
         }
     }
 
@@ -107,22 +162,59 @@ impl WindowsBroker {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn resolve_target_with_fallback(&mut self) -> Option<LastFocusedTarget> {
+        let candidate = {
+            let mut service = self.lock_service();
+            service.resolve_focused_window()
+        };
+        let resolved_current = candidate.and_then(|hwnd| {
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(HWND(hwnd as *mut c_void), Some(&mut pid));
+            }
+            let path = get_window_path(hwnd).ok()?;
+            let bundle_id = path.to_string_lossy().into_owned();
+            Some((hwnd, pid, bundle_id))
+        });
+        let target = self.last_focused.resolve(
+            resolved_current
+                .as_ref()
+                .map(|(h, p, b)| (*h, *p, b.as_str())),
+            std::process::id(),
+            Self::is_elocutio,
+        )?;
+        self.lock_service().set_fallback_window(Some(target.hwnd));
+        Some(target)
+    }
+
     pub fn should_lint_focused_window(&mut self) -> Option<bool> {
-        let focused_window = self.lock_service().resolve_focused_window()?;
-        let path = get_window_path(focused_window).ok()?;
-        let bundle_id = path.to_string_lossy().into_owned();
-        if Self::is_elocutio(&bundle_id) {
+        let Some(target) = self.resolve_target_with_fallback() else {
+            if elocutio_desktop::elo_overlay::windows_debug_enabled() {
+                eprintln!("[elo-win-debug] should_lint: no foreground/cached external target");
+            }
+            return None;
+        };
+
+        if !(self.is_integration_enabled)(&target.bundle_id) {
+            if elocutio_desktop::elo_overlay::windows_debug_enabled() {
+                eprintln!(
+                    "[elo-win-debug] should_lint=false: integration disabled/ignored for {}",
+                    target.bundle_id
+                );
+            }
             return Some(false);
         }
 
-        self.last_focused_bundle_id = Some(bundle_id.clone());
-
-        if !(self.is_integration_enabled)(&bundle_id) {
-            return Some(false);
-        }
-
-        match window_is_moving(HWND(focused_window as *mut c_void)) {
-            Ok(is_moving) => Some(!is_moving),
+        match window_is_moving(HWND(target.hwnd as *mut c_void)) {
+            Ok(is_moving) => {
+                if is_moving && elocutio_desktop::elo_overlay::windows_debug_enabled() {
+                    eprintln!(
+                        "[elo-win-debug] should_lint=false: window moving ({})",
+                        target.bundle_id
+                    );
+                }
+                Some(!is_moving)
+            }
             Err(error) => {
                 eprintln!(
                     "Unable to determine whether the focused Windows window is moving: {error}"
@@ -163,18 +255,39 @@ impl OsBroker for WindowsBroker {
         let field_outcome = self.lock_service().get_field_snapshot();
         let snapshot = match field_outcome {
             FieldSnapshotOutcome::Found(snapshot) => snapshot,
-            FieldSnapshotOutcome::Sensitive | FieldSnapshotOutcome::None => {
+            FieldSnapshotOutcome::Sensitive => {
+                if elocutio_desktop::elo_overlay::windows_debug_enabled() {
+                    eprintln!(
+                        "[elo-win-debug] get_boxes: sensitive field refused for {:?}",
+                        self.last_focused.current().map(|t| t.bundle_id.as_str())
+                    );
+                }
+                self.clear_active_field_state();
+                return Some(Vec::new());
+            }
+            FieldSnapshotOutcome::None => {
+                if elocutio_desktop::elo_overlay::windows_debug_enabled() {
+                    eprintln!(
+                        "[elo-win-debug] get_boxes: no UIA text/document field found for {:?}",
+                        self.last_focused.current().map(|t| t.bundle_id.as_str())
+                    );
+                }
                 self.clear_active_field_state();
                 return Some(Vec::new());
             }
         };
 
         if snapshot.is_readonly {
+            if elocutio_desktop::elo_overlay::windows_debug_enabled() {
+                eprintln!(
+                    "[elo-win-debug] get_boxes: field is read-only for {:?}",
+                    self.last_focused.current().map(|t| t.bundle_id.as_str())
+                );
+            }
             self.clear_active_field_state();
             return Some(Vec::new());
         }
 
-        self.last_focused_pid = (snapshot.pid > 0).then_some(snapshot.pid);
         self.has_active_field = true;
         self.active_field_rect = snapshot.field_rect;
         self.active_field_text = (!snapshot.text.is_empty()).then_some(snapshot.text.clone());
@@ -196,13 +309,32 @@ impl OsBroker for WindowsBroker {
 
         let text = snapshot.text;
         if text.is_empty() || text.len() > MAX_AUTO_LINT_BYTES {
+            if elocutio_desktop::elo_overlay::windows_debug_enabled() {
+                eprintln!(
+                    "[elo-win-debug] get_boxes: skipping lints (text_len={}) for {:?}",
+                    text.len(),
+                    self.last_focused.current().map(|t| t.bundle_id.as_str())
+                );
+            }
             return Some(Vec::new());
         }
 
         let lints = lint_text(&text);
-        let rects = self
+        let rects = match self
             .lock_service()
-            .get_bounding_boxes(&text, lints.values().flatten().map(|lint| lint.span))?;
+            .get_bounding_boxes(&text, lints.values().flatten().map(|lint| lint.span))
+        {
+            Some(rects) => rects,
+            None => {
+                if elocutio_desktop::elo_overlay::windows_debug_enabled() {
+                    eprintln!(
+                        "[elo-win-debug] get_boxes: get_bounding_boxes returned None for {:?}",
+                        self.last_focused.current().map(|t| t.bundle_id.as_str())
+                    );
+                }
+                return Some(Vec::new());
+            }
+        };
 
         Some(
             lints
@@ -258,6 +390,7 @@ impl OsBroker for WindowsBroker {
     }
 
     fn selected_text(&mut self) -> Result<Option<String>, String> {
+        let _ = self.resolve_target_with_fallback();
         match self.lock_service().get_field_snapshot() {
             FieldSnapshotOutcome::Found(snapshot) => Ok(snapshot
                 .selection
@@ -271,6 +404,7 @@ impl OsBroker for WindowsBroker {
     }
 
     fn replace_selection_via_paste(&mut self, replacement: &str) -> Result<bool, String> {
+        let _ = self.resolve_target_with_fallback();
         let snapshot = match self.lock_service().get_field_snapshot() {
             FieldSnapshotOutcome::Found(snapshot) => snapshot,
             FieldSnapshotOutcome::Sensitive => {
@@ -295,6 +429,17 @@ impl OsBroker for WindowsBroker {
         if !clipboard::activate_window(snapshot.window) {
             return Err(
                 "Could not bring the target app to the front, so nothing was pasted.".to_string(),
+            );
+        }
+        if snapshot.supports_text_pattern
+            && !self
+                .lock_service()
+                .verify_active_selection(snapshot.window, &selection.text)
+        {
+            elocutio_desktop::elo_overlay::request_refresh();
+            return Err(
+                "Active selection collapsed or changed before pasting; nothing was pasted."
+                    .to_string(),
             );
         }
 
@@ -322,6 +467,12 @@ impl OsBroker for WindowsBroker {
                 }
             }
         }
+        if elocutio_desktop::elo_overlay::windows_debug_enabled() {
+            eprintln!(
+                "[elo-win-debug] replace_selection_via_paste: hwnd={} paste_res={:?} verified={}",
+                snapshot.window, paste_res, verified
+            );
+        }
 
         if !clip_snapshot.is_lossless() {
             eprintln!(
@@ -336,12 +487,17 @@ impl OsBroker for WindowsBroker {
     }
 
     fn focused_text(&mut self) -> Result<Option<FocusedText>, String> {
+        let cached = self.resolve_target_with_fallback();
         let Some((window, pid, text)) = self.lock_service().get_text_checked()? else {
             return Ok(None);
         };
-        let path = get_window_path(window)
-            .map_err(|error| format!("Could not identify the focused app path: {error}"))?;
-        let bundle_id = path.to_string_lossy().into_owned();
+        let bundle_id = match get_window_path(window) {
+            Ok(path) => path.to_string_lossy().into_owned(),
+            Err(_) => cached
+                .as_ref()
+                .map(|t| t.bundle_id.clone())
+                .ok_or_else(|| "Could not identify the focused app path.".to_string())?,
+        };
         if Self::is_elocutio(&bundle_id) {
             return Ok(None);
         }
@@ -369,34 +525,21 @@ impl OsBroker for WindowsBroker {
     }
 
     fn focused_bundle_id(&mut self) -> Result<Option<String>, String> {
-        let window = {
-            let mut service = self.lock_service();
-            service
-                .resolve_focused_window()
-                .or_else(|| service.last_focused_window())
-        };
-        if let Some(window) = window
-            && let Ok(path) = get_window_path(window)
-        {
-            let bundle_id = path.to_string_lossy().into_owned();
-            if !Self::is_elocutio(&bundle_id) {
-                self.last_focused_bundle_id = Some(bundle_id.clone());
-            }
-            return Ok(Some(bundle_id));
-        }
-        Ok(self.last_focused_bundle_id.clone())
+        Ok(self.resolve_target_with_fallback().map(|t| t.bundle_id))
     }
 
     fn replace_focused_text(&mut self, text: &str) -> Result<bool, String> {
+        let _ = self.resolve_target_with_fallback();
         replace_entire_field_on_service(&self.service, text, false)
     }
 
     fn replace_target_text(&mut self, new_text: &str) -> Result<bool, String> {
+        let _ = self.resolve_target_with_fallback();
         replace_entire_field_on_service(&self.service, new_text, true)
     }
 
     fn focused_app_display_name(&self) -> Option<String> {
-        let bundle_id = self.last_focused_bundle_id.as_deref()?;
+        let bundle_id = self.last_focused.current().map(|t| t.bundle_id.as_str())?;
         if let Some(entry) = look_up_application(bundle_id) {
             return Some(entry.display_name);
         }
@@ -412,7 +555,32 @@ impl OsBroker for WindowsBroker {
     }
 
     fn focused_pid(&self) -> Option<i32> {
-        self.last_focused_pid
+        self.last_focused.current().map(|t| t.pid)
+    }
+
+    fn active_target_window_frame(&self) -> Option<(isize, Rect, bool)> {
+        let hwnd_raw = self
+            .last_focused
+            .current()
+            .map(|t| t.hwnd)
+            .or_else(|| self.lock_service().last_focused_window())?;
+        if hwnd_raw == 0 {
+            return None;
+        }
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+        let width = (rect.right - rect.left) as f64;
+        let height = (rect.bottom - rect.top) as f64;
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let is_moving = window_is_moving(hwnd).unwrap_or(false);
+        Some((
+            hwnd_raw,
+            Rect::new(rect.left as f64, rect.top as f64, width, height),
+            is_moving,
+        ))
     }
 
     fn records_accepted_edit_on_apply(&self) -> bool {
@@ -420,6 +588,7 @@ impl OsBroker for WindowsBroker {
     }
 
     fn replace_target_span(&mut self, source_text: &str, edit: SpanEdit<'_>) -> Result<(), String> {
+        let _ = self.resolve_target_with_fallback();
         apply_span_on_service(&self.service, source_text, edit)
     }
 
@@ -579,9 +748,34 @@ fn replace_entire_field_on_service(
     Ok(applied)
 }
 
+static APPLY_SPAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct ApplySpanInFlightGuard;
+
+impl ApplySpanInFlightGuard {
+    fn try_acquire() -> Option<Self> {
+        APPLY_SPAN_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for ApplySpanInFlightGuard {
+    fn drop(&mut self) {
+        APPLY_SPAN_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpanWriteStrategy {
+    /// True single-line / plain-text `Edit` controls without `UITextPattern`:
+    /// whole-field `ValuePattern::SetValue` cannot destroy rich formatting.
     FullFieldValuePattern,
+    /// Any control supporting `UITextPattern`, `ControlType::Document`, or Word
+    /// (`WINWORD.EXE`): always use span-level `UITextPattern` selection +
+    /// `Ctrl+V` paste of ONLY the replacement slice so tables, HTML styling,
+    /// and embedded images are preserved.
     SpanSelectAndPaste,
 }
 
@@ -602,6 +796,12 @@ fn apply_span_on_service(
     source_text: &str,
     edit: SpanEdit<'_>,
 ) -> Result<(), String> {
+    let Some(_in_flight) = ApplySpanInFlightGuard::try_acquire() else {
+        if elocutio_desktop::elo_overlay::windows_debug_enabled() {
+            eprintln!("[elo-win-debug] apply_span IGNORED: another span edit is already in flight");
+        }
+        return Err("Another replacement is already in progress.".to_string());
+    };
     let snapshot = match lock_automation(service).get_field_snapshot() {
         FieldSnapshotOutcome::Found(snapshot) => snapshot,
         FieldSnapshotOutcome::Sensitive => {
@@ -638,11 +838,26 @@ fn apply_span_on_service(
     let mut applied = false;
     let mut abort_full_field_fallback = write_strategy == SpanWriteStrategy::SpanSelectAndPaste;
     if write_strategy == SpanWriteStrategy::FullFieldValuePattern {
-        match lock_automation(service).set_value_with_readback(
+        let value_outcome = lock_automation(service).set_value_with_readback(
             snapshot.window,
             Some(&snapshot.text),
             &updated,
-        ) {
+        );
+        if elocutio_desktop::elo_overlay::windows_debug_enabled() {
+            eprintln!(
+                "[elo-win-debug] apply_span: hwnd={} pid={} span=({}..{}) original={:?} replacement={:?} readonly={} strategy={:?} set_value={:?}",
+                snapshot.window,
+                snapshot.pid,
+                live_start,
+                live_end,
+                original,
+                edit.text,
+                snapshot.is_readonly,
+                write_strategy,
+                value_outcome
+            );
+        }
+        match value_outcome {
             ValueWriteOutcome::Sensitive => {
                 return Err("Refusing to modify a password or protected text field.".to_string());
             }
@@ -653,25 +868,76 @@ fn apply_span_on_service(
             ValueWriteOutcome::Applied => applied = true,
             ValueWriteOutcome::FallbackNeeded => {}
         }
+    } else if elocutio_desktop::elo_overlay::windows_debug_enabled() {
+        eprintln!(
+            "[elo-win-debug] apply_span: hwnd={} pid={} span=({}..{}) original={:?} replacement={:?} readonly={} strategy={:?} (skipping ValuePattern::SetValue)",
+            snapshot.window,
+            snapshot.pid,
+            live_start,
+            live_end,
+            original,
+            edit.text,
+            snapshot.is_readonly,
+            write_strategy,
+        );
     }
-
     if !applied {
-        match lock_automation(service).select_span(SpanSelectRequest {
+        let select_outcome = lock_automation(service).select_span(SpanSelectRequest {
             window: snapshot.window,
             expected_live: snapshot.text.clone(),
             char_start: live_start,
             char_len: live_end - live_start,
-            utf16_start,
-            utf16_len,
             expected_original: original.clone(),
-        }) {
+        });
+        if elocutio_desktop::elo_overlay::windows_debug_enabled() {
+            eprintln!(
+                "[elo-win-debug] apply_span: select_span outcome={:?} hwnd={}",
+                select_outcome, snapshot.window
+            );
+        }
+        match select_outcome {
             SpanSelectOutcome::Sensitive => {
                 return Err("Refusing to modify a password or protected text field.".to_string());
+            }
+            SpanSelectOutcome::Mismatch => {
+                elocutio_desktop::elo_overlay::request_refresh();
+                return Err(
+                    "The target text range did not match the expected text; edit aborted safely."
+                        .to_string(),
+                );
             }
             SpanSelectOutcome::Selected => {
                 if !clipboard::activate_window(snapshot.window) {
                     return Err(
                         "Could not bring the target app to the front, so nothing was pasted."
+                            .to_string(),
+                    );
+                }
+                let mut selection_confirmed =
+                    lock_automation(service).verify_active_selection(snapshot.window, &original);
+                if !selection_confirmed {
+                    let retry = lock_automation(service).select_span(SpanSelectRequest {
+                        window: snapshot.window,
+                        expected_live: snapshot.text.clone(),
+                        char_start: live_start,
+                        char_len: live_end - live_start,
+                        expected_original: original.clone(),
+                    });
+                    if retry == SpanSelectOutcome::Selected {
+                        selection_confirmed = lock_automation(service)
+                            .verify_active_selection(snapshot.window, &original);
+                    }
+                }
+                if !selection_confirmed {
+                    if elocutio_desktop::elo_overlay::windows_debug_enabled() {
+                        eprintln!(
+                            "[elo-win-debug] apply_span ABORT BEFORE Ctrl+V: active UIA selection did not match {:?}",
+                            original
+                        );
+                    }
+                    elocutio_desktop::elo_overlay::request_refresh();
+                    return Err(
+                        "Active selection collapsed or did not match the target text; aborted safely before pasting."
                             .to_string(),
                     );
                 }
@@ -696,6 +962,12 @@ fn apply_span_on_service(
                             break;
                         }
                     }
+                }
+                if elocutio_desktop::elo_overlay::windows_debug_enabled() {
+                    eprintln!(
+                        "[elo-win-debug] apply_span: paste_res={:?} verified_readback={}",
+                        paste_res, applied
+                    );
                 }
                 clipboard::restore(clip_snapshot);
                 paste_res?;
@@ -884,8 +1156,8 @@ pub fn get_window_path(window_id: isize) -> WindowsResult<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        SpanWriteStrategy, choose_span_write_strategy, display_name_from_exe_path,
-        suggestion_replacement,
+        SpanWriteStrategy, TargetFocusTracker, choose_span_write_strategy,
+        display_name_from_exe_path, suggestion_replacement,
     };
     use harper_core::linting::Suggestion;
     use std::path::Path;
@@ -934,6 +1206,91 @@ mod tests {
             choose_span_write_strategy(false, false, true),
             SpanWriteStrategy::SpanSelectAndPaste
         );
+        assert_eq!(
+            choose_span_write_strategy(false, false, false),
+            SpanWriteStrategy::FullFieldValuePattern
+        );
+    }
+
+    #[test]
+    fn target_focus_tracker_ignores_elocutio_and_preserves_last_external_target() {
+        let mut tracker = TargetFocusTracker::default();
+        let own_pid = 9001;
+        let is_elocutio = |bundle: &str| bundle.to_ascii_lowercase().contains("elocutio");
+
+        // Record an external Word window.
+        let recorded = tracker.resolve(
+            Some((101, 4000, r"C:\Program Files\Microsoft Office\WINWORD.EXE")),
+            own_pid,
+            is_elocutio,
+        );
+        assert_eq!(
+            recorded.as_ref().map(|t| (t.hwnd, t.pid)),
+            Some((101, 4000))
+        );
+
+        // Hovering/focusing Elocutio (own PID, elocutio bundle, or hwnd=0) must NOT overwrite it.
+        let preserved_own_pid = tracker.resolve(
+            Some((202, own_pid, r"C:\Apps\elocutio-windows.exe")),
+            own_pid,
+            is_elocutio,
+        );
+        assert_eq!(preserved_own_pid.as_ref().map(|t| t.hwnd), Some(101));
+
+        let preserved_elocutio_bundle = tracker.resolve(
+            Some((203, 5555, r"C:\Apps\Elocutio.exe")),
+            own_pid,
+            is_elocutio,
+        );
+        assert_eq!(
+            preserved_elocutio_bundle.as_ref().map(|t| t.hwnd),
+            Some(101)
+        );
+
+        assert!(
+            tracker
+                .record_if_external(0, 4000, r"C:\Windows\notepad.exe", own_pid, is_elocutio)
+                .is_none()
+        );
+        assert_eq!(tracker.current().map(|t| t.hwnd), Some(101));
+
+        // Focusing another external app updates the cached target.
+        let updated = tracker.resolve(
+            Some((303, 6000, r"C:\Windows\System32\notepad.exe")),
+            own_pid,
+            is_elocutio,
+        );
+        assert_eq!(updated.as_ref().map(|t| (t.hwnd, t.pid)), Some((303, 6000)));
+    }
+
+    #[test]
+    fn rich_text_and_text_pattern_controls_never_use_full_field_set_value() {
+        use super::{SpanWriteStrategy, choose_span_write_strategy};
+
+        // New Outlook / Chromium contenteditable / RichEdit / Notepad with UITextPattern:
+        // must route to span-level select + paste so tables, styling, and embedded images survive.
+        assert_eq!(
+            choose_span_write_strategy(true, true, false),
+            SpanWriteStrategy::SpanSelectAndPaste
+        );
+        assert_eq!(
+            choose_span_write_strategy(true, false, false),
+            SpanWriteStrategy::SpanSelectAndPaste
+        );
+        assert_eq!(
+            choose_span_write_strategy(false, true, false),
+            SpanWriteStrategy::SpanSelectAndPaste
+        );
+        assert_eq!(
+            choose_span_write_strategy(true, true, true),
+            SpanWriteStrategy::SpanSelectAndPaste
+        );
+        assert_eq!(
+            choose_span_write_strategy(false, false, true),
+            SpanWriteStrategy::SpanSelectAndPaste
+        );
+
+        // Plain single-line Edit without UITextPattern can safely use ValuePattern::SetValue.
         assert_eq!(
             choose_span_write_strategy(false, false, false),
             SpanWriteStrategy::FullFieldValuePattern

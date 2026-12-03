@@ -82,6 +82,179 @@ impl EloRect {
     }
 }
 
+/// Converts a physical Win32 monitor rectangle and DPI scale factor (`dpi / 96.0`) to logical
+/// overlay coordinates `(x, y, width, height)`.
+pub fn physical_to_logical_monitor_rect(
+    phys_x: i32,
+    phys_y: i32,
+    phys_w: i32,
+    phys_h: i32,
+    scale: f64,
+) -> (f64, f64, f64, f64) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    (
+        f64::from(phys_x) / scale,
+        f64::from(phys_y) / scale,
+        (f64::from(phys_w) / scale).max(800.0),
+        (f64::from(phys_h) / scale).max(600.0),
+    )
+}
+
+/// Interprets an environment variable value for `ELOCUTIO_WINDOWS_DEBUG`.
+pub fn is_truthy_debug_env(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Whether verbose Windows overlay/UIA diagnostic logging is enabled (`ELOCUTIO_WINDOWS_DEBUG=1`).
+pub fn windows_debug_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        is_truthy_debug_env(std::env::var("ELOCUTIO_WINDOWS_DEBUG").ok().as_deref())
+    })
+}
+
+const WINDOW_MOVEMENT_SETTLE_DELAY: Duration = Duration::from_millis(280);
+const WINDOW_FRAME_EPSILON: f64 = 1.5;
+
+/// Snapshot of a target window's outer screen rectangle used to detect dragging/resizing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowFrame {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl WindowFrame {
+    pub fn from_rect(rect: crate::rect::Rect) -> Self {
+        Self {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        }
+    }
+
+    pub fn changed_significantly(self, other: Self) -> bool {
+        (self.x - other.x).abs() > WINDOW_FRAME_EPSILON
+            || (self.y - other.y).abs() > WINDOW_FRAME_EPSILON
+            || (self.width - other.width).abs() > WINDOW_FRAME_EPSILON
+            || (self.height - other.height).abs() > WINDOW_FRAME_EPSILON
+    }
+}
+
+/// Tracks foreground target window moves/resizes across polls with a short settle debounce.
+#[derive(Debug, Default)]
+pub struct WindowMovementState {
+    tracked_hwnd: isize,
+    last_frame: Option<WindowFrame>,
+    moving_until: Option<Instant>,
+}
+
+impl WindowMovementState {
+    pub fn clear(&mut self) {
+        self.tracked_hwnd = 0;
+        self.last_frame = None;
+        self.moving_until = None;
+    }
+
+    /// Observes the target window's current frame and OS move/size flag.
+    /// Returns `true` while the overlay should remain hidden and suppressed.
+    pub fn observe(
+        &mut self,
+        hwnd: isize,
+        frame: WindowFrame,
+        os_moving: bool,
+        now: Instant,
+    ) -> bool {
+        if hwnd == 0 {
+            self.clear();
+            return false;
+        }
+        if self.tracked_hwnd != hwnd {
+            self.tracked_hwnd = hwnd;
+            self.last_frame = Some(frame);
+            self.moving_until = if os_moving {
+                Some(now + WINDOW_MOVEMENT_SETTLE_DELAY)
+            } else {
+                None
+            };
+            return os_moving;
+        }
+
+        let frame_moved = self
+            .last_frame
+            .is_some_and(|prev| prev.changed_significantly(frame));
+        self.last_frame = Some(frame);
+
+        if os_moving || frame_moved {
+            self.moving_until = Some(now + WINDOW_MOVEMENT_SETTLE_DELAY);
+            return true;
+        }
+
+        match self.moving_until {
+            Some(until) if now < until => true,
+            _ => {
+                self.moving_until = None;
+                false
+            }
+        }
+    }
+}
+
+fn snapshot_state_hash(
+    snapshot: &EloOverlaySnapshot,
+    mon_x: f64,
+    mon_y: f64,
+    mon_w: f64,
+    mon_h: f64,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    snapshot.field_active.hash(&mut hasher);
+    snapshot.app_bundle_id.hash(&mut hasher);
+    (mon_x as i32).hash(&mut hasher);
+    (mon_y as i32).hash(&mut hasher);
+    (mon_w as i32).hash(&mut hasher);
+    (mon_h as i32).hash(&mut hasher);
+    snapshot.alerts.len().hash(&mut hasher);
+    for a in &snapshot.alerts {
+        a.id.hash(&mut hasher);
+        a.message.hash(&mut hasher);
+        a.category.hash(&mut hasher);
+        (a.rect.x as i32).hash(&mut hasher);
+        (a.rect.y as i32).hash(&mut hasher);
+    }
+    if let Some(fr) = snapshot.field_rect {
+        (fr.x as i32).hash(&mut hasher);
+        (fr.y as i32).hash(&mut hasher);
+        (fr.width as i32).hash(&mut hasher);
+        (fr.height as i32).hash(&mut hasher);
+    }
+    if let Some(wr) = snapshot.widget_rect {
+        (wr.x as i32).hash(&mut hasher);
+        (wr.y as i32).hash(&mut hasher);
+    }
+    if let Some(selection) = &snapshot.selection {
+        selection.char_start.hash(&mut hasher);
+        selection.char_end.hash(&mut hasher);
+    }
+    for fix in &snapshot.sentence_fixes {
+        fix.id.hash(&mut hasher);
+        fix.corrected.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// One replacement option for an alert.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EloSuggestion {
@@ -217,6 +390,8 @@ struct SharedOverlayState {
     monitor_origin: (f64, f64),
     monitor_size: (f64, f64),
     main_display_height: f64,
+    #[cfg(target_os = "windows")]
+    physical_monitor_rect: (i32, i32, i32, i32),
     studio_launch: StudioLaunchState,
     command_tx: Option<Sender<OverlayCommand>>,
 }
@@ -235,6 +410,8 @@ impl Default for SharedOverlayState {
             monitor_origin: (0.0, 0.0),
             monitor_size: (1728.0, 1117.0),
             main_display_height: 1117.0,
+            #[cfg(target_os = "windows")]
+            physical_monitor_rect: (0, 0, 1920, 1080),
             studio_launch: StudioLaunchState::default(),
             command_tx: None,
         }
@@ -473,6 +650,7 @@ pub fn set_overlay_input_focus(focused: bool) {
             if focused {
                 if let Some(overlay_win) = app_for_main.get_webview_window("elo-overlay") {
                     remember_windows_input_target();
+                    let _ = overlay_win.set_focusable(true);
                     let _ = overlay_win.set_ignore_cursor_events(false);
                     IGNORING_CURSOR.store(false, Ordering::Relaxed);
                     let _ = overlay_win.set_focus();
@@ -480,6 +658,7 @@ pub fn set_overlay_input_focus(focused: bool) {
                 }
             } else {
                 if let Some(overlay_win) = app_for_main.get_webview_window("elo-overlay") {
+                    let _ = overlay_win.set_focusable(false);
                     let _ = overlay_win.set_ignore_cursor_events(true);
                     IGNORING_CURSOR.store(true, Ordering::Relaxed);
                 }
@@ -803,15 +982,25 @@ pub fn ensure_overlay_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         return Ok(existing);
     }
 
+    #[cfg(target_os = "windows")]
+    let WindowsMonitorBounds {
+        logical: (mon_x, mon_y, mon_w, mon_h, main_h),
+        physical: phys_rect,
+    } = resolve_windows_monitor_bounds(app, None, None);
+    #[cfg(not(target_os = "windows"))]
     let (mon_x, mon_y, mon_w, mon_h, main_h) = active_display_quartz_bounds(app, None, None);
     {
         let mut guard = lock_state();
         guard.monitor_origin = (mon_x, mon_y);
         guard.monitor_size = (mon_w, mon_h);
         guard.main_display_height = main_h;
+        #[cfg(target_os = "windows")]
+        {
+            guard.physical_monitor_rect = phys_rect;
+        }
     }
 
-    let window = WebviewWindowBuilder::new(
+    let builder = WebviewWindowBuilder::new(
         app,
         "elo-overlay",
         WebviewUrl::App("index.html#elo-overlay".into()),
@@ -827,8 +1016,12 @@ pub fn ensure_overlay_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     .accept_first_mouse(true)
     .resizable(false)
     .shadow(false)
-    .visible(false)
-    .build()?;
+    .visible(false);
+
+    #[cfg(target_os = "windows")]
+    let builder = builder.focusable(false);
+
+    let window = builder.build()?;
 
     let _ = window.set_ignore_cursor_events(true);
     IGNORING_CURSOR.store(true, Ordering::Relaxed);
@@ -839,7 +1032,14 @@ pub fn ensure_overlay_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         configure_macos_overlay_nswindow(app, &window, mon_x, mon_y, mon_w, mon_h, main_h);
     }
     #[cfg(target_os = "windows")]
-    configure_windows_overlay_hwnd(app, &window, mon_x, mon_y, mon_w, mon_h);
+    configure_windows_overlay_hwnd(
+        app,
+        &window,
+        phys_rect.0,
+        phys_rect.1,
+        phys_rect.2,
+        phys_rect.3,
+    );
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = window.show();
 
@@ -1032,37 +1232,6 @@ fn active_display_quartz_bounds(
 }
 
 /// Converts a monitor rectangle in physical pixels to the logical coordinates the Windows broker
-/// reports, which divide physical pixels by the monitor's DPI scale.
-#[cfg(any(target_os = "windows", test))]
-fn physical_to_logical_monitor_rect(
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    scale: f64,
-) -> (f64, f64, f64, f64) {
-    let scale = if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
-    };
-    (
-        f64::from(x) / scale,
-        f64::from(y) / scale,
-        f64::from(width) / scale,
-        f64::from(height) / scale,
-    )
-}
-
-/// The monitor the overlay last covered, in logical units (what the rest of the overlay uses)
-/// and physical pixels (what `SetWindowPos` needs).
-#[cfg(target_os = "windows")]
-#[derive(Clone, Copy)]
-struct WindowsMonitorBounds {
-    logical: (f64, f64, f64, f64),
-    physical: (i32, i32, i32, i32),
-}
-
 #[cfg(target_os = "windows")]
 static LAST_WINDOWS_MONITOR: StdMutex<Option<WindowsMonitorBounds>> = StdMutex::new(None);
 
@@ -1099,7 +1268,7 @@ fn windows_physical_bounds(mon_x: f64, mon_y: f64, mon_w: f64, mon_h: f64) -> (i
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     if let Some(bounds) = last {
-        let (lx, ly, lw, lh) = bounds.logical;
+        let (lx, ly, lw, lh, _) = bounds.logical;
         if close(lx, mon_x) && close(ly, mon_y) && close(lw, mon_w) && close(lh, mon_h) {
             return bounds.physical;
         }
@@ -1121,33 +1290,52 @@ fn windows_physical_bounds(mon_x: f64, mon_y: f64, mon_w: f64, mon_h: f64) -> (i
 /// underlines on any scaled monitor that is not at the desktop origin, so the physical
 /// rectangle is converted here and kept for `SetWindowPos`.
 #[cfg(target_os = "windows")]
-fn active_display_quartz_bounds(
+#[derive(Clone, Copy)]
+struct WindowsMonitorBounds {
+    logical: (f64, f64, f64, f64, f64),
+    physical: (i32, i32, i32, i32),
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_monitor_bounds(
     app: &AppHandle,
     target_rect: Option<Rect>,
     fallback_cursor: Option<egui::Pos2>,
-) -> (f64, f64, f64, f64, f64) {
+) -> WindowsMonitorBounds {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+        MonitorFromPoint, MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    let fg_hmon = if !fg_hwnd.0.is_null() {
+        Some(unsafe { MonitorFromWindow(fg_hwnd, MONITOR_DEFAULTTONEAREST) })
+    } else {
+        None
     };
 
     let broker_scale = windows_foreground_scale();
     let to_physical = |value: f64| (value * broker_scale).round() as i32;
-    let pt = if let Some(target) = target_rect {
-        POINT {
+    let hmon = if let Some(target) = target_rect {
+        let pt = POINT {
             x: to_physical(target.x + target.width * 0.5),
             y: to_physical(target.y + target.height * 0.5),
-        }
+        };
+        unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) }
     } else if let Some(cursor) = fallback_cursor {
-        POINT {
+        let pt = POINT {
             x: to_physical(f64::from(cursor.x)),
             y: to_physical(f64::from(cursor.y)),
-        }
+        };
+        unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) }
     } else {
-        POINT { x: 0, y: 0 }
+        fg_hmon.unwrap_or_else(|| unsafe {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        })
     };
 
-    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -1159,28 +1347,46 @@ fn active_display_quartz_bounds(
             (mi.rcMonitor.right - mi.rcMonitor.left).max(1),
             (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1),
         );
-        let logical = physical_to_logical_monitor_rect(
+        let (lx, ly, lw, lh) = physical_to_logical_monitor_rect(
             physical.0,
             physical.1,
             physical.2,
             physical.3,
             windows_monitor_scale(hmon),
         );
+        let bounds = WindowsMonitorBounds {
+            logical: (lx, ly, lw, lh, lh),
+            physical,
+        };
         *LAST_WINDOWS_MONITOR
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) =
-            Some(WindowsMonitorBounds { logical, physical });
-        let (lx, ly, lw, lh) = logical;
-        (lx, ly, lw, lh, lh)
+            .unwrap_or_else(PoisonError::into_inner) = Some(bounds);
+        bounds
     } else if let Ok(Some(monitor)) = app.primary_monitor() {
         let scale = monitor.scale_factor().max(1.0);
         let pos = monitor.position();
         let size = monitor.size();
-        let w = (f64::from(size.width) / scale).max(800.0);
-        let h = (f64::from(size.height) / scale).max(600.0);
-        (f64::from(pos.x) / scale, f64::from(pos.y) / scale, w, h, h)
+        let (lx, ly, lw, lh) = physical_to_logical_monitor_rect(
+            pos.x,
+            pos.y,
+            i32::try_from(size.width).unwrap_or(1920),
+            i32::try_from(size.height).unwrap_or(1080),
+            scale,
+        );
+        WindowsMonitorBounds {
+            logical: (lx, ly, lw, lh, lh),
+            physical: (
+                pos.x,
+                pos.y,
+                i32::try_from(size.width).unwrap_or(1920),
+                i32::try_from(size.height).unwrap_or(1080),
+            ),
+        }
     } else {
-        (0.0, 0.0, 1920.0, 1080.0, 1080.0)
+        WindowsMonitorBounds {
+            logical: (0.0, 0.0, 1920.0, 1080.0, 1080.0),
+            physical: (0, 0, 1920, 1080),
+        }
     }
 }
 
@@ -1544,22 +1750,23 @@ static PREV_WND_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::Atomic
 fn configure_windows_overlay_hwnd(
     app: &AppHandle,
     window: &WebviewWindow,
-    mon_x: f64,
-    mon_y: f64,
-    mon_w: f64,
-    mon_h: f64,
+    phys_x: i32,
+    phys_y: i32,
+    phys_w: i32,
+    phys_h: i32,
 ) {
     let win = window.clone();
-    let (phys_x, phys_y, phys_w, phys_h) = windows_physical_bounds(mon_x, mon_y, mon_w, mon_h);
     let _ = app.run_on_main_thread(move || {
         use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
             CallWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetWindowLongPtrW, GetWindowLongW,
-            HWND_TOPMOST, MA_ACTIVATE, MA_NOACTIVATE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
-            ShowWindow, WM_MOUSEACTIVATE, WNDPROC, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            HWND_TOPMOST, MA_ACTIVATE, MA_NOACTIVATE, STYLESTRUCT, SW_SHOWNOACTIVATE,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowLongW,
+            SetWindowPos, ShowWindow, WM_MOUSEACTIVATE, WM_STYLECHANGING, WNDPROC,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         };
 
+        let _ = win.set_focusable(false);
         let Ok(hwnd) = win.hwnd() else {
             return;
         };
@@ -1592,6 +1799,21 @@ fn configure_windows_overlay_hwnd(
                         LRESULT(MA_NOACTIVATE as isize)
                     }
                 } else {
+                    if msg == WM_STYLECHANGING
+                        && wparam.0 == (GWL_EXSTYLE.0 as usize)
+                        && lparam.0 != 0
+                    {
+                        // tao's WindowState::apply_diff rewrites GWL_EXSTYLE from scratch when
+                        // toggling WS_EX_TRANSPARENT | WS_EX_LAYERED; keep WS_EX_TOOLWINDOW
+                        // (and WS_EX_NOACTIVATE while input isn't focused) intact.
+                        unsafe {
+                            let styles = &mut *(lparam.0 as *mut STYLESTRUCT);
+                            styles.styleNew |= WS_EX_TOOLWINDOW.0;
+                            if !OVERLAY_INPUT_FOCUSED.load(Ordering::Relaxed) {
+                                styles.styleNew |= WS_EX_NOACTIVATE.0;
+                            }
+                        }
+                    }
                     let prev = PREV_WND_PROC.load(Ordering::Relaxed);
                     if prev != 0 {
                         unsafe {
@@ -1616,7 +1838,26 @@ fn configure_windows_overlay_hwnd(
                 PREV_WND_PROC.store(old_proc, Ordering::SeqCst);
             }
 
+            // Transition tao's internal WindowFlags::VISIBLE = true so set_ignore_cursor_events
+            // never hides the window via ShowWindow(SW_HIDE), and keep focusable=false so
+            // tao shows with SW_SHOWNOACTIVATE.
+            let _ = win.show();
+
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                phys_x,
+                phys_y,
+                phys_w,
+                phys_h,
+                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if windows_debug_enabled() {
+                eprintln!(
+                    "[elo-win-debug] overlay hwnd configured: phys=({phys_x}, {phys_y}, {phys_w}x{phys_h})"
+                );
+            }
         }
     });
 }
@@ -1624,13 +1865,12 @@ fn configure_windows_overlay_hwnd(
 #[cfg(target_os = "windows")]
 fn sync_overlay_window_to_display(
     app: &AppHandle,
-    mon_x: f64,
-    mon_y: f64,
-    mon_w: f64,
-    mon_h: f64,
-    main_h: f64,
+    logical_bounds: (f64, f64, f64, f64, f64),
+    phys_rect: (i32, i32, i32, i32),
     force_order_front: bool,
 ) {
+    let (mon_x, mon_y, mon_w, mon_h, main_h) = logical_bounds;
+    let (phys_x, phys_y, phys_w, phys_h) = phys_rect;
     let mut needs_update = force_order_front;
     {
         let mut guard = lock_state();
@@ -1638,13 +1878,19 @@ fn sync_overlay_window_to_display(
             || (guard.monitor_origin.1 - mon_y).abs() > 0.5
             || (guard.monitor_size.0 - mon_w).abs() > 0.5
             || (guard.monitor_size.1 - mon_h).abs() > 0.5
-            || (guard.main_display_height - main_h).abs() > 0.5;
+            || (guard.main_display_height - main_h).abs() > 0.5
+            || guard.physical_monitor_rect != phys_rect;
         if changed {
             guard.monitor_origin = (mon_x, mon_y);
             guard.monitor_size = (mon_w, mon_h);
             guard.main_display_height = main_h;
+            guard.physical_monitor_rect = phys_rect;
             needs_update = true;
-            eprintln!("elo overlay display synced: windows=({mon_x}, {mon_y}, {mon_w}x{mon_h})");
+            if windows_debug_enabled() {
+                eprintln!(
+                    "[elo-win-debug] overlay display synced: logical=({mon_x:.1}, {mon_y:.1}, {mon_w:.1}x{mon_h:.1}) phys=({phys_x}, {phys_y}, {phys_w}x{phys_h})"
+                );
+            }
         }
     }
 
@@ -1658,9 +1904,13 @@ fn sync_overlay_window_to_display(
     let (phys_x, phys_y, phys_w, phys_h) = windows_physical_bounds(mon_x, mon_y, mon_w, mon_h);
     let _ = app.run_on_main_thread(move || {
         use windows::Win32::UI::WindowsAndMessaging::{
-            HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
+            HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
+            ShowWindow,
         };
 
+        if !win.is_visible().unwrap_or(true) {
+            let _ = win.show();
+        }
         let Ok(hwnd) = win.hwnd() else {
             return;
         };
@@ -1675,6 +1925,7 @@ fn sync_overlay_window_to_display(
                 phys_h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
     });
 }
@@ -1752,6 +2003,7 @@ fn sentence_ranges(chars: &[char]) -> Vec<(usize, usize)> {
     };
     for (index, &c) in chars.iter().enumerate() {
         let ends_sentence = c == '\n'
+            || c == '\r'
             || (matches!(c, '.' | '!' | '?')
                 && chars.get(index + 1).is_none_or(|next| next.is_whitespace()));
         if ends_sentence {
@@ -2146,6 +2398,12 @@ fn handle_command(
             suggestion_index,
         } => {
             let Some(pos) = active_lints.iter().position(|(id, _, _)| *id == alert_id) else {
+                if windows_debug_enabled() {
+                    eprintln!(
+                        "[elo-win-debug] ApplyAlert ignored: alert_id={alert_id:?} not in active_lints (len={})",
+                        active_lints.len()
+                    );
+                }
                 return false;
             };
             let (_, mut actionable, suggestions) = active_lints.remove(pos);
@@ -2182,20 +2440,33 @@ fn handle_command(
         }
         OverlayCommand::ApplySentenceFix { fix_id } => {
             let (fix, source_text) = {
-                let guard = lock_state();
-                (
+                let mut guard = lock_state();
+                let found_idx = guard
+                    .snapshot
+                    .sentence_fixes
+                    .iter()
+                    .position(|fix| fix.id == fix_id);
+                let fix = found_idx.map(|idx| guard.snapshot.sentence_fixes.remove(idx));
+                if let Some(ref f) = fix {
                     guard
                         .snapshot
-                        .sentence_fixes
-                        .iter()
-                        .find(|fix| fix.id == fix_id)
-                        .cloned(),
-                    guard.snapshot.source_text.clone(),
-                )
+                        .alerts
+                        .retain(|alert| !f.alert_ids.contains(&alert.id));
+                    if guard.snapshot.alerts.is_empty() {
+                        guard.frontend_card_rect = None;
+                    }
+                }
+                (fix, guard.snapshot.source_text.clone())
             };
             let Some(fix) = fix else {
+                if windows_debug_enabled() {
+                    eprintln!(
+                        "[elo-win-debug] ApplySentenceFix ignored: fix_id={fix_id:?} not found"
+                    );
+                }
                 return false;
             };
+            active_lints.retain(|(id, _, _)| !fix.alert_ids.contains(id));
             let edit = SpanEdit {
                 start: fix.char_start,
                 end: fix.char_end,
@@ -2207,20 +2478,7 @@ fn handle_command(
             if let Err(error) = broker.replace_target_span(&source_text, edit) {
                 eprintln!("Could not apply the sentence correction: {error}");
             }
-            active_lints.retain(|(id, _, _)| !fix.alert_ids.contains(id));
             let _ = crate::voice::refresh_feedback();
-            let mut guard = lock_state();
-            guard
-                .snapshot
-                .alerts
-                .retain(|alert| !fix.alert_ids.contains(&alert.id));
-            guard
-                .snapshot
-                .sentence_fixes
-                .retain(|other| other.id != fix.id);
-            if guard.snapshot.alerts.is_empty() {
-                guard.frontend_card_rect = None;
-            }
             true
         }
         OverlayCommand::DismissSentenceFix { fix_id } => {
@@ -2380,6 +2638,31 @@ fn hit_test(state: &SharedOverlayState, cursor: Option<egui::Pos2>) -> (bool, Op
     (over_widget || over_card || over_alert, logical)
 }
 
+/// Whether the hover popover should be visible: only when the cursor is over a
+/// flagged lint span or inside the open popover card (or while dragging).
+fn should_show_hover_popover(state: &SharedOverlayState, cursor: Option<egui::Pos2>) -> bool {
+    if !state.snapshot.service_enabled || !state.snapshot.field_active {
+        return false;
+    }
+    if state.is_dragging {
+        return true;
+    }
+    let Some(cursor) = cursor else {
+        return false;
+    };
+    let lx = f64::from(cursor.x) - state.monitor_origin.0;
+    let ly = f64::from(cursor.y) - state.monitor_origin.1;
+    let over_card = state
+        .frontend_card_rect
+        .is_some_and(|cr| cr.contains(lx, ly, 14.0));
+    let over_alert = state
+        .snapshot
+        .alerts
+        .iter()
+        .any(|a| a.rect.contains(lx, ly, 6.0));
+    over_card || over_alert
+}
+
 /// Keeps the overlay click-through everywhere except over the `"elo"` widget, underlined words,
 /// or the open suggestion card, and turns clicks there into frontend events.
 ///
@@ -2389,6 +2672,7 @@ fn run_hit_test_loop(app: &AppHandle) {
     let mut prev_mouse_down = false;
     let mut press_origin: Option<(f64, f64)> = None;
     let mut hover_outside_since: Option<Instant> = None;
+    let mut was_hover_active = false;
 
     loop {
         let idle = !OVERLAY_RUNNING.load(Ordering::Relaxed) || {
@@ -2402,7 +2686,17 @@ fn run_hit_test_loop(app: &AppHandle) {
         });
 
         let cursor_pos = global_cursor_position();
-        let (cursor_over_interactive, logical_cursor) = hit_test(&lock_state(), cursor_pos);
+        let (cursor_over_interactive, logical_cursor, hover_active) = {
+            let state = lock_state();
+            let (over, logical) = hit_test(&state, cursor_pos);
+            let hover = should_show_hover_popover(&state, cursor_pos);
+            (over, logical, hover)
+        };
+        if was_hover_active && !hover_active {
+            let _ = app.emit("elo-overlay-hover-leave", ());
+        }
+        was_hover_active = hover_active;
+
         CURSOR_OVER_INTERACTIVE.store(cursor_over_interactive, Ordering::Relaxed);
         set_window_ignore_cursor(app, !cursor_over_interactive);
 
@@ -2475,6 +2769,7 @@ fn run_overlay_loop(
     let mut next_poll = Instant::now();
     let mut last_emitted_hash: u64 = 0;
     let mut last_observed_text_hash: Option<u64> = None;
+    let mut window_movement = WindowMovementState::default();
     let mut cached_linter_state: Option<(
         harper_core::Dialect,
         u64,
@@ -2551,6 +2846,7 @@ fn run_overlay_loop(
             broker.accessibility_permission_status() == AccessibilityPermissionStatus::Granted;
 
         if !service_enabled || !ax_trusted {
+            window_movement.clear();
             active_lints.clear();
             suggestion_count.set(0);
             {
@@ -2563,6 +2859,48 @@ fn run_overlay_loop(
                 guard.snapshot.field_rect = None;
             }
             set_window_ignore_cursor(app, true);
+            continue;
+        }
+
+        let target_window_moving = match broker.active_target_window_frame() {
+            Some((hwnd, frame, is_moving)) => window_movement.observe(
+                hwnd,
+                WindowFrame::from_rect(frame),
+                is_moving,
+                Instant::now(),
+            ),
+            None => {
+                window_movement.clear();
+                false
+            }
+        };
+
+        if target_window_moving {
+            active_lints.clear();
+            suggestion_count.set(0);
+            next_poll = Instant::now() + Duration::from_millis(80);
+            let snap = {
+                let mut guard = lock_state();
+                guard.frontend_card_rect = None;
+                guard.snapshot.service_enabled = service_enabled;
+                guard.snapshot.ax_trusted = ax_trusted;
+                guard.snapshot.field_active = false;
+                guard.snapshot.field_rect = None;
+                guard.snapshot.widget_rect = None;
+                guard.snapshot.alerts.clear();
+                guard.snapshot.selection = None;
+                guard.snapshot.sentence_fixes.clear();
+                guard.snapshot.clone()
+            };
+            set_window_ignore_cursor(app, true);
+            let state_hash = snapshot_state_hash(&snap, 0.0, 0.0, 0.0, 0.0);
+            if state_hash != last_emitted_hash {
+                last_emitted_hash = state_hash;
+                if windows_debug_enabled() {
+                    eprintln!("[elo-win-debug] hiding overlay while target window moves/resizes");
+                }
+                let _ = app.emit("elo-overlay-snapshot", &snap);
+            }
             continue;
         }
 
@@ -2622,11 +2960,25 @@ fn run_overlay_loop(
         };
 
         let cursor_pos = broker.cursor_position();
+        #[cfg(target_os = "windows")]
+        let WindowsMonitorBounds {
+            logical: (mon_x, mon_y, mon_w, mon_h, main_h),
+            physical: phys_rect,
+        } = resolve_windows_monitor_bounds(app, raw_field_rect, cursor_pos);
+        #[cfg(not(target_os = "windows"))]
         let (mon_x, mon_y, mon_w, mon_h, main_h) =
             active_display_quartz_bounds(app, raw_field_rect, cursor_pos);
         let work_area =
             active_display_work_area(raw_field_rect, cursor_pos, mon_x, mon_y, mon_w, mon_h);
         let app_changed = lock_state().snapshot.app_bundle_id != bundle_id && has_active_field;
+        #[cfg(target_os = "windows")]
+        sync_overlay_window_to_display(
+            app,
+            (mon_x, mon_y, mon_w, mon_h, main_h),
+            phys_rect,
+            app_changed,
+        );
+        #[cfg(not(target_os = "windows"))]
         sync_overlay_window_to_display(app, mon_x, mon_y, mon_w, mon_h, main_h, app_changed);
 
         let mut new_active_lints: ActiveLints = Vec::new();
@@ -2815,46 +3167,28 @@ fn run_overlay_loop(
         }
 
         // Emit update event when snapshot changes
-        let state_hash = {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            snapshot.field_active.hash(&mut hasher);
-            snapshot.app_bundle_id.hash(&mut hasher);
-            (mon_x as i32).hash(&mut hasher);
-            (mon_y as i32).hash(&mut hasher);
-            (mon_w as i32).hash(&mut hasher);
-            (mon_h as i32).hash(&mut hasher);
-            snapshot.alerts.len().hash(&mut hasher);
-            for a in &snapshot.alerts {
-                a.id.hash(&mut hasher);
-                a.message.hash(&mut hasher);
-                a.category.hash(&mut hasher);
-                (a.rect.x as i32).hash(&mut hasher);
-                (a.rect.y as i32).hash(&mut hasher);
-            }
-            if let Some(fr) = snapshot.field_rect {
-                (fr.x as i32).hash(&mut hasher);
-                (fr.y as i32).hash(&mut hasher);
-                (fr.width as i32).hash(&mut hasher);
-                (fr.height as i32).hash(&mut hasher);
-            }
-            if let Some(wr) = snapshot.widget_rect {
-                (wr.x as i32).hash(&mut hasher);
-                (wr.y as i32).hash(&mut hasher);
-            }
-            if let Some(selection) = &snapshot.selection {
-                selection.char_start.hash(&mut hasher);
-                selection.char_end.hash(&mut hasher);
-            }
-            for fix in &snapshot.sentence_fixes {
-                fix.id.hash(&mut hasher);
-                fix.corrected.hash(&mut hasher);
-            }
-            hasher.finish()
-        };
+        let state_hash = snapshot_state_hash(&snapshot, mon_x, mon_y, mon_w, mon_h);
 
         if state_hash != last_emitted_hash {
             last_emitted_hash = state_hash;
+            if windows_debug_enabled() {
+                eprintln!(
+                    "[elo-win-debug] snapshot: bundle={:?} active={} field_active={} text_len={} raw_field_rect={:?} field_rect={:?} mon=({:.1},{:.1},{:.1}x{:.1}) alerts={} has_sel={} widget_rect={:?}",
+                    snapshot.app_bundle_id,
+                    has_active_field,
+                    snapshot.field_active,
+                    snapshot.source_text.len(),
+                    raw_field_rect,
+                    snapshot.field_rect,
+                    mon_x,
+                    mon_y,
+                    mon_w,
+                    mon_h,
+                    snapshot.alerts.len(),
+                    snapshot.selection.is_some(),
+                    snapshot.widget_rect,
+                );
+            }
             let _ = app.emit("elo-overlay-snapshot", &snapshot);
         }
     }
@@ -2964,6 +3298,11 @@ mod tests {
         assert_eq!(
             sentences("lets go. I want this! Done?  Yes\nNext line"),
             ["lets go.", "I want this!", "Done?", "Yes", "Next line"]
+        );
+        // Standalone CR paragraph breaks from Microsoft Word also split sentences cleanly.
+        assert_eq!(
+            sentences("Sincerely,\r\rTheir There are an apple"),
+            ["Sincerely,", "Their There are an apple"]
         );
         // A full stop inside a number or a file name does not end a sentence.
         assert_eq!(
@@ -3174,6 +3513,56 @@ mod tests {
     }
 
     #[test]
+    fn hover_popover_visibility_requires_cursor_over_lint_or_popover() {
+        let mut state = SharedOverlayState::default();
+        state.snapshot.service_enabled = true;
+        state.snapshot.field_active = true;
+        state.snapshot.alerts.push(EloAlert {
+            id: "SpellCheck:0:5".to_string(),
+            rule_name: "SpellCheck".to_string(),
+            category: "correctness".to_string(),
+            category_label: "Correctness".to_string(),
+            subcategory: "Spelling".to_string(),
+            color: "#E5484D".to_string(),
+            original: "Moing".to_string(),
+            message: "Unknown word".to_string(),
+            context_before: String::new(),
+            context_after: " forward".to_string(),
+            suggestions: Vec::new(),
+            char_start: 0,
+            char_end: 5,
+            rect: rect(120.0, 200.0, 48.0, 18.0),
+            sentence_fix_id: None,
+        });
+
+        // Lints exist in the active field, but cursor is elsewhere -> hidden.
+        assert!(!should_show_hover_popover(
+            &state,
+            Some(egui::pos2(20.0, 20.0))
+        ));
+        assert!(!should_show_hover_popover(&state, None));
+
+        // Cursor hovers over the flagged lint span -> visible.
+        assert!(should_show_hover_popover(
+            &state,
+            Some(egui::pos2(140.0, 210.0))
+        ));
+
+        // Popover card opens below the span and cursor moves inside it -> stays visible.
+        state.frontend_card_rect = Some(rect(120.0, 224.0, 220.0, 140.0));
+        assert!(should_show_hover_popover(
+            &state,
+            Some(egui::pos2(180.0, 280.0))
+        ));
+
+        // Cursor moves away from both the lint span and the popover card -> hidden.
+        assert!(!should_show_hover_popover(
+            &state,
+            Some(egui::pos2(500.0, 500.0))
+        ));
+    }
+
+    #[test]
     fn the_dictionary_fingerprint_sees_replaced_words() {
         use harper_core::DictWordMetadata;
         use harper_core::spell::MutableDictionary;
@@ -3195,6 +3584,45 @@ mod tests {
             dictionary(&["alpha", "gamma"])
         );
         assert_ne!(dictionary(&["alpha"]), dictionary(&["alpha", "beta"]));
+    }
+
+    #[test]
+    fn adding_a_word_to_user_dictionary_clears_subsequent_lints() {
+        use harper_core::DictWordMetadata;
+
+        let mut config = Config::new();
+        let sample = "We tested blorple yesterday.";
+        let fp_before = dictionary_fingerprint(&config.mutable_dictionary);
+        let dict_before =
+            Config::dictionary_from_user_dictionary(config.mutable_dictionary.clone());
+        let mut linter_before = config.create_linter();
+        let doc_before = Document::new_markdown_default(sample, &dict_before);
+        let lints_before = linter_before.organized_lints(&doc_before);
+        assert!(
+            lints_before.values().flatten().any(|lint| {
+                let chars: Vec<char> = sample.chars().collect();
+                lint.get_str(&chars) == "blorple"
+            }),
+            "expected blorple to be flagged before adding to dictionary"
+        );
+
+        config
+            .mutable_dictionary
+            .append_word_str("blorple", DictWordMetadata::default());
+        let fp_after = dictionary_fingerprint(&config.mutable_dictionary);
+        assert_ne!(fp_before, fp_after);
+
+        let dict_after = Config::dictionary_from_user_dictionary(config.mutable_dictionary.clone());
+        let mut linter_after = config.create_linter();
+        let doc_after = Document::new_markdown_default(sample, &dict_after);
+        let lints_after = linter_after.organized_lints(&doc_after);
+        assert!(
+            !lints_after.values().flatten().any(|lint| {
+                let chars: Vec<char> = sample.chars().collect();
+                lint.get_str(&chars) == "blorple"
+            }),
+            "expected blorple to be ignored after adding to dictionary"
+        );
     }
 
     #[test]
@@ -3444,5 +3872,69 @@ mod tests {
             Some(99)
         ));
         assert!(state.frontend_card_rect.is_none());
+    }
+
+    #[test]
+    fn physical_to_logical_monitor_rect_handles_ultrawide_and_dpi_scaling() {
+        // 3440x1440 ultrawide at 125% scaling
+        assert_eq!(
+            physical_to_logical_monitor_rect(0, 0, 3440, 1440, 1.25),
+            (0.0, 0.0, 2752.0, 1152.0)
+        );
+        // Secondary left ultrawide at 150% scaling with negative physical origin
+        assert_eq!(
+            physical_to_logical_monitor_rect(-3840, 0, 3840, 1600, 1.5),
+            (-2560.0, 0.0, 2560.0, 1066.6666666666667)
+        );
+        // Degenerate zero scale safely falls back to 1.0
+        assert_eq!(
+            physical_to_logical_monitor_rect(0, 0, 1920, 1080, 0.0),
+            (0.0, 0.0, 1920.0, 1080.0)
+        );
+    }
+
+    #[test]
+    fn windows_debug_env_flag_parses_truthy_values() {
+        assert!(is_truthy_debug_env(Some("1")));
+        assert!(is_truthy_debug_env(Some(" true ")));
+        assert!(is_truthy_debug_env(Some("yes")));
+        assert!(is_truthy_debug_env(Some("ON")));
+        assert!(!is_truthy_debug_env(Some("0")));
+        assert!(!is_truthy_debug_env(Some("")));
+        assert!(!is_truthy_debug_env(None));
+    }
+
+    #[test]
+    fn window_movement_state_suppresses_during_drag_resize_and_settle() {
+        let t0 = Instant::now();
+        let initial = WindowFrame {
+            x: 100.0,
+            y: 100.0,
+            width: 1200.0,
+            height: 800.0,
+        };
+        let mut tracker = WindowMovementState::default();
+
+        // First observation of a stationary window does not suppress.
+        assert!(!tracker.observe(42, initial, false, t0));
+
+        // Moving the window frame suppresses and starts the settle window.
+        let moved = WindowFrame {
+            x: 140.0,
+            ..initial
+        };
+        assert!(tracker.observe(42, moved, false, t0 + Duration::from_millis(50)));
+        // Sub-threshold jitter stays suppressed during settle debounce, then clears after settle.
+        assert!(tracker.observe(42, moved, false, t0 + Duration::from_millis(200)));
+        assert!(!tracker.observe(
+            42,
+            moved,
+            false,
+            t0 + Duration::from_millis(50) + WINDOW_MOVEMENT_SETTLE_DELAY
+        ));
+
+        // OS-reported moving/resizing flag also suppresses and resets on new hwnd.
+        assert!(tracker.observe(42, moved, true, t0 + Duration::from_secs(1)));
+        assert!(!tracker.observe(99, initial, false, t0 + Duration::from_secs(1)));
     }
 }

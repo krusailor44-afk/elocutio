@@ -1283,6 +1283,7 @@ async fn add_to_dictionary(
         .save_to_system()
         .await
         .map_err(|error| error.to_string())?;
+    crate::elo_overlay::request_refresh();
 
     Ok(())
 }

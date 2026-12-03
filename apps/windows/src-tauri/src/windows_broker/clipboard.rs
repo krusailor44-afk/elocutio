@@ -30,7 +30,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RBUTTON, VK_RWIN, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+    BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
 };
 use windows::core::PCWSTR;
 
@@ -360,6 +360,46 @@ pub fn restore(snapshot: ClipboardSnapshot) {
     }
 }
 
+fn window_pid(hwnd: HWND) -> u32 {
+    if hwnd.0.is_null() {
+        return 0;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+fn windows_share_root_owner(
+    fg_hwnd: isize,
+    target_hwnd: isize,
+    fg_root_owner: isize,
+    target_root_owner: isize,
+) -> bool {
+    if fg_hwnd == 0 || target_hwnd == 0 {
+        return false;
+    }
+    if fg_hwnd == target_hwnd {
+        return true;
+    }
+    fg_root_owner != 0 && fg_root_owner == target_root_owner
+}
+
+fn foreground_matches_target(fg: HWND, target: HWND, _target_pid: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor};
+
+    if fg.0.is_null() || target.0.is_null() {
+        return false;
+    }
+    if fg == target {
+        return true;
+    }
+    let fg_root = unsafe { GetAncestor(fg, GA_ROOTOWNER) }.0 as isize;
+    let target_root = unsafe { GetAncestor(target, GA_ROOTOWNER) }.0 as isize;
+    windows_share_root_owner(fg.0 as isize, target.0 as isize, fg_root, target_root)
+}
+
 /// Ensures `window` owns foreground input focus before posting synthetic `Ctrl+A` / `Ctrl+V`.
 pub fn activate_window(window: isize) -> bool {
     if window == 0 {
@@ -367,29 +407,60 @@ pub fn activate_window(window: isize) -> bool {
     }
 
     let target_hwnd = HWND(window as *mut c_void);
-    if unsafe { GetForegroundWindow() } == target_hwnd {
+    let mut target_pid = 0u32;
+    let target_thread = unsafe { GetWindowThreadProcessId(target_hwnd, Some(&mut target_pid)) };
+    let fg_before = unsafe { GetForegroundWindow() };
+
+    if foreground_matches_target(fg_before, target_hwnd, target_pid) {
+        if elocutio_desktop::elo_overlay::windows_debug_enabled() {
+            eprintln!(
+                "[elo-win-debug] activate_window: already active hwnd={} fg={} pid={}",
+                window, fg_before.0 as isize, target_pid
+            );
+        }
         return true;
     }
 
-    let fg_hwnd = unsafe { GetForegroundWindow() };
-    let fg_thread = if fg_hwnd.0.is_null() {
+    let fg_thread = if fg_before.0.is_null() {
         0
     } else {
-        unsafe { GetWindowThreadProcessId(fg_hwnd, None) }
+        unsafe { GetWindowThreadProcessId(fg_before, None) }
     };
     let current_thread = unsafe { GetCurrentThreadId() };
-    let attached = fg_thread != 0
+    let attached_fg = fg_thread != 0
         && fg_thread != current_thread
         && unsafe { AttachThreadInput(current_thread, fg_thread, true) }.as_bool();
+    let attached_target = target_thread != 0
+        && target_thread != current_thread
+        && target_thread != fg_thread
+        && unsafe { AttachThreadInput(current_thread, target_thread, true) }.as_bool();
 
-    let _ = unsafe { SetForegroundWindow(target_hwnd) };
+    let _ = unsafe { BringWindowToTop(target_hwnd) };
+    let fg_set_ok = unsafe { SetForegroundWindow(target_hwnd) }.as_bool();
 
-    if attached {
+    if attached_target {
+        let _ = unsafe { AttachThreadInput(current_thread, target_thread, false) };
+    }
+    if attached_fg {
         let _ = unsafe { AttachThreadInput(current_thread, fg_thread, false) };
     }
 
     for attempt in 0..8 {
-        if unsafe { GetForegroundWindow() } == target_hwnd {
+        let fg_now = unsafe { GetForegroundWindow() };
+        if foreground_matches_target(fg_now, target_hwnd, target_pid) {
+            // Brief settle pause so Word / Chromium processes focus restoration before Ctrl+V.
+            std::thread::sleep(Duration::from_millis(25));
+            if elocutio_desktop::elo_overlay::windows_debug_enabled() {
+                eprintln!(
+                    "[elo-win-debug] activate_window: focused target hwnd={} fg_before={} fg_now={} fg_pid={} target_pid={} set_fg={}",
+                    window,
+                    fg_before.0 as isize,
+                    fg_now.0 as isize,
+                    window_pid(fg_now),
+                    target_pid,
+                    fg_set_ok
+                );
+            }
             return true;
         }
         if attempt < 7 {
@@ -397,6 +468,18 @@ pub fn activate_window(window: isize) -> bool {
         }
     }
 
+    let fg_final = unsafe { GetForegroundWindow() };
+    if elocutio_desktop::elo_overlay::windows_debug_enabled() {
+        eprintln!(
+            "[elo-win-debug] activate_window FAILED: target_hwnd={} target_pid={} fg_before={} fg_final={} fg_final_pid={} set_fg={}",
+            window,
+            target_pid,
+            fg_before.0 as isize,
+            fg_final.0 as isize,
+            window_pid(fg_final),
+            fg_set_ok
+        );
+    }
     false
 }
 
@@ -460,7 +543,6 @@ fn wait_for_pointer_and_modifier_release() -> Result<(), String> {
         },
     )
 }
-
 fn keyboard_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
@@ -502,7 +584,7 @@ mod tests {
         CF_BITMAP_ID, CF_DIB_ID, CF_ENHMETAFILE_ID, CF_HDROP_ID, CF_METAFILEPICT_ID, CF_PALETTE_ID,
         CF_TEXT_ID, HISTORY_OPT_OUT_FORMAT, encode_utf16_nul_bytes, is_hglobal_clipboard_format,
         is_transient_exclusion_format_name, poll_modifier_release, should_restore_clipboard,
-        standard_format_label, store_snapshot_format,
+        standard_format_label, store_snapshot_format, windows_share_root_owner,
     };
     use std::time::Duration;
 
@@ -588,5 +670,13 @@ mod tests {
 
         let err = poll_modifier_release(4, Duration::from_millis(0), || true, || true);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn foreground_match_requires_same_hwnd_or_root_owner() {
+        assert!(windows_share_root_owner(100, 100, 100, 100));
+        assert!(windows_share_root_owner(200, 100, 100, 100));
+        assert!(!windows_share_root_owner(200, 100, 200, 100));
+        assert!(!windows_share_root_owner(0, 100, 0, 100));
     }
 }

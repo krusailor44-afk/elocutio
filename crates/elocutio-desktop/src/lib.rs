@@ -122,6 +122,18 @@ pub fn platform_action_shortcut_spec(is_macos: bool) -> (Modifiers, &'static str
     }
 }
 
+/// Returns the modifier chord for global card-navigation shortcuts.
+///
+/// On Windows, bare `Ctrl+Alt` collides with `AltGr` on international keyboard layouts, and
+/// `Ctrl+Alt+Shift` is reserved for action shortcuts (`E`/`A`/`Z`), so `Alt+Shift` is used.
+pub fn platform_card_shortcut_modifiers(is_macos: bool) -> Modifiers {
+    if is_macos {
+        Modifiers::CONTROL | Modifiers::ALT
+    } else {
+        Modifiers::ALT | Modifiers::SHIFT
+    }
+}
+
 /// Registers the system-wide Rewrite Selection, Analyze Field, Undo, and card shortcuts.
 fn register_shortcuts(app: &tauri::AppHandle) {
     let (action_mods, rewrite_hint) = platform_action_shortcut_spec(cfg!(target_os = "macos"));
@@ -210,43 +222,34 @@ fn register_shortcuts(app: &tauri::AppHandle) {
 fn register_card_shortcuts(app: &tauri::AppHandle) {
     use crate::config::CardCommand;
 
+    let card_mods = platform_card_shortcut_modifiers(cfg!(target_os = "macos"));
     let bindings: [(Modifiers, Code, CardCommand, &str); 6] = [
+        (card_mods, Code::KeyG, CardCommand::Focus, "focus the card"),
         (
-            Modifiers::CONTROL | Modifiers::ALT,
-            Code::KeyG,
-            CardCommand::Focus,
-            "focus the card",
-        ),
-        (
-            Modifiers::CONTROL | Modifiers::ALT,
+            card_mods,
             Code::KeyN,
             CardCommand::NextSuggestion,
             "next suggestion",
         ),
         (
-            Modifiers::CONTROL | Modifiers::ALT,
+            card_mods,
             Code::KeyB,
             CardCommand::PreviousSuggestion,
             "previous suggestion",
         ),
         (
-            Modifiers::CONTROL | Modifiers::ALT,
+            card_mods,
             Code::KeyA,
             CardCommand::Accept,
             "accept the suggestion",
         ),
         (
-            Modifiers::CONTROL | Modifiers::ALT,
+            card_mods,
             Code::KeyD,
             CardCommand::Dismiss,
             "dismiss the suggestion",
         ),
-        (
-            Modifiers::CONTROL | Modifiers::ALT,
-            Code::KeyK,
-            CardCommand::Close,
-            "close the card",
-        ),
+        (card_mods, Code::KeyK, CardCommand::Close, "close the card"),
     ];
 
     for (modifiers, code, command, label) in bindings {
@@ -261,6 +264,12 @@ fn register_card_shortcuts(app: &tauri::AppHandle) {
             });
         if let Err(error) = result {
             eprintln!("Could not register the shortcut to {label}: {error}");
+            #[cfg(target_os = "windows")]
+            crate::rewrite::notify(
+                app,
+                "Shortcut unavailable",
+                &format!("Could not register the shortcut to {label}: {error}"),
+            );
         }
     }
 }
@@ -490,7 +499,7 @@ fn run_tauri(context: tauri::Context) {
 
 #[cfg(test)]
 mod shortcut_tests {
-    use super::platform_action_shortcut_spec;
+    use super::{platform_action_shortcut_spec, platform_card_shortcut_modifiers};
     use tauri_plugin_global_shortcut::Modifiers;
 
     #[test]
@@ -506,5 +515,22 @@ mod shortcut_tests {
         let (mods, hint) = platform_action_shortcut_spec(true);
         assert_eq!(mods, Modifiers::ALT | Modifiers::SUPER);
         assert_eq!(hint, "⌥⌘E");
+    }
+
+    #[test]
+    fn windows_card_shortcuts_avoid_altgr_and_action_chords() {
+        let card_mods = platform_card_shortcut_modifiers(false);
+        let (action_mods, _) = platform_action_shortcut_spec(false);
+        assert_ne!(card_mods, Modifiers::CONTROL | Modifiers::ALT);
+        assert!(!card_mods.contains(Modifiers::SUPER));
+        assert_ne!(card_mods, action_mods);
+    }
+
+    #[test]
+    fn macos_card_shortcuts_keep_control_alt() {
+        assert_eq!(
+            platform_card_shortcut_modifiers(true),
+            Modifiers::CONTROL | Modifiers::ALT
+        );
     }
 }
