@@ -9,6 +9,7 @@ pub struct Args {
 
 impl Args {
     /// Returns whether `--autostart` is set and the main window should stay hidden on startup.
+    #[cfg(any(target_os = "windows", test))]
     pub fn should_start_hidden(&self) -> bool {
         self.autostart
     }

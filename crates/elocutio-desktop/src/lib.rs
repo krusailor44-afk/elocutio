@@ -419,21 +419,19 @@ fn run_tauri(context: tauri::Context) {
     );
     let config = Arc::new(Mutex::new(config));
 
-    let mut builder = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .manage(config.clone())
         .manage(RwLock::new(broker))
         .manage(async_runtime);
 
     #[cfg(target_os = "windows")]
-    {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            if !should_skip_show_on_second_instance(&argv)
-                && let Err(error) = windows::show_settings_window(app)
-            {
-                tracing::warn!("Could not show settings window from second instance: {error}");
-            }
-        }));
-    }
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+        if !should_skip_show_on_second_instance(&argv)
+            && let Err(error) = windows::show_settings_window(app)
+        {
+            tracing::warn!("Could not show settings window from second instance: {error}");
+        }
+    }));
 
     #[cfg(target_os = "windows")]
     let autostart_args: Option<Vec<&'static str>> = Some(vec!["--autostart"]);
