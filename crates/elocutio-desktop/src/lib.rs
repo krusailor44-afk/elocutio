@@ -23,6 +23,7 @@ mod coalesce;
 pub mod color;
 mod commands;
 pub mod config;
+pub mod context_ranker;
 pub mod elo_overlay;
 pub mod events;
 pub mod gate;

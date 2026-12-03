@@ -30,6 +30,8 @@ pub fn application_message_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool {
         get_lint_rules,
         get_debounce_ms,
         set_debounce_ms,
+        get_context_rerank_enabled,
+        set_context_rerank_enabled,
         get_current_version,
         get_provider_settings,
         set_provider_kind,
@@ -260,6 +262,25 @@ async fn set_debounce_ms(
 #[tauri::command]
 fn get_current_version<R: Runtime>(app: tauri::AppHandle<R>) -> String {
     app.package_info().version.to_string()
+}
+
+#[tauri::command]
+async fn get_context_rerank_enabled(config: State<'_, Arc<Mutex<Config>>>) -> Result<bool, String> {
+    Ok(config.lock().await.context_rerank_enabled)
+}
+
+#[tauri::command]
+async fn set_context_rerank_enabled(
+    enabled: bool,
+    config: State<'_, Arc<Mutex<Config>>>,
+) -> Result<(), String> {
+    let mut cfg = config.lock().await;
+    cfg.context_rerank_enabled = enabled;
+    cfg.save_to_system()
+        .await
+        .map_err(|error| error.to_string())?;
+    crate::elo_overlay::request_refresh();
+    Ok(())
 }
 
 #[derive(serde::Serialize)]
@@ -1916,7 +1937,7 @@ async fn check_text_local(
         std::sync::Mutex<Option<StudioLinterCacheEntry>>,
     > = std::sync::OnceLock::new();
 
-    let ignored_lints = {
+    let (ignored_lints, context_rerank_enabled) = {
         use harper_core::spell::Dictionary;
         let cfg = config.lock().await;
         // The linter is rebuilt when the dictionary's contents change, not
@@ -1946,7 +1967,7 @@ async fn check_text_local(
             let linter = cfg.create_linter();
             *guard = Some((dialect, dict_fingerprint, rule_epoch, linter, dict));
         }
-        cfg.ignored_lints.clone()
+        (cfg.ignored_lints.clone(), cfg.context_rerank_enabled)
     };
 
     // Linting a long document takes real CPU time, so it runs on the blocking
@@ -1963,7 +1984,15 @@ async fn check_text_local(
         });
         let (_, _, _, linter, dictionary) = guard.as_mut()?;
         let doc = harper_core::Document::new_markdown_default(&lint_text, dictionary);
-        let organized = linter.organized_lints(&doc);
+        let mut organized = linter.organized_lints(&doc);
+        if context_rerank_enabled {
+            crate::context_ranker::rerank_organized_lints(
+                &lint_text,
+                &mut organized,
+                linter,
+                dictionary,
+            );
+        }
         Some((organized, doc))
     })
     .await

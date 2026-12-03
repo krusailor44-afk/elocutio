@@ -2584,17 +2584,26 @@ fn run_overlay_loop(
                 let linter = cfg.create_linter();
                 cached_linter_state = Some((dialect, dictionary_key, rule_epoch, linter, dict));
             }
-            cfg.ignored_lints.clone()
+            (cfg.ignored_lints.clone(), cfg.context_rerank_enabled)
         };
 
         let Some((_, _, _, ref mut linter, ref dictionary)) = cached_linter_state else {
             continue;
         };
+        let (ignored_lints, context_rerank_enabled) = ignored_lints;
         let mut lint_callback = |text: &str| {
             let doc = Document::new_markdown_default(text, dictionary);
             let mut organized = linter.organized_lints(&doc);
             for lints in organized.values_mut() {
                 ignored_lints.remove_ignored(lints, &doc);
+            }
+            if context_rerank_enabled {
+                crate::context_ranker::rerank_organized_lints(
+                    text,
+                    &mut organized,
+                    linter,
+                    dictionary,
+                );
             }
             organized
         };

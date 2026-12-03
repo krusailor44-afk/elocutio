@@ -136,6 +136,8 @@ pub struct Config {
     /// when automatic enablement would otherwise turn the app on. This is the
     /// control the privacy docs promise for "apps you exclude".
     pub blocklist: Vec<String>,
+    /// Whether local context-aware suggestion reranking is enabled.
+    pub context_rerank_enabled: bool,
 }
 
 impl Config {
@@ -165,6 +167,7 @@ impl Config {
             widget_anchors: crate::widget_anchor::WidgetAnchors::default(),
             local_only: false,
             blocklist: Vec::new(),
+            context_rerank_enabled: true,
         }
     }
 
@@ -509,6 +512,7 @@ impl Config {
             "widget_anchors": self.widget_anchors,
             "local_only": self.local_only,
             "blocklist": self.blocklist,
+            "context_rerank_enabled": self.context_rerank_enabled,
         }))
     }
 
@@ -562,6 +566,8 @@ impl Config {
                 .unwrap_or_default(),
             local_only: deserialize_optional_field(object, "local_only")?.unwrap_or(false),
             blocklist: deserialize_optional_field(object, "blocklist")?.unwrap_or_default(),
+            context_rerank_enabled: deserialize_optional_field(object, "context_rerank_enabled")?
+                .unwrap_or(true),
         })
     }
 }
