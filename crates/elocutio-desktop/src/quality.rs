@@ -362,7 +362,8 @@ pub fn run_local_eval() -> LocalEvalReport {
             dialect: case.dialect,
             ..Default::default()
         };
-        let dict = crate::config::Config::dictionary_from_user_dictionary(cfg.mutable_dictionary.clone());
+        let dict =
+            crate::config::Config::dictionary_from_user_dictionary(cfg.mutable_dictionary.clone());
         let mut linter = cfg.create_linter();
         let doc = harper_core::Document::new_markdown_default(case.text, &dict);
         let organized = linter.organized_lints(&doc);
@@ -371,11 +372,7 @@ pub fn run_local_eval() -> LocalEvalReport {
 
         let mut observed: Vec<(String, String, Vec<String>)> = Vec::new();
         for edit in elocutio_analysis::supplemental_local_edits(case.text) {
-            observed.push((
-                edit.rule_name.to_string(),
-                edit.original,
-                edit.replacements,
-            ));
+            observed.push((edit.rule_name.to_string(), edit.original, edit.replacements));
         }
         for (rule, lints) in &organized {
             for lint in lints {
@@ -417,7 +414,12 @@ pub fn run_local_eval() -> LocalEvalReport {
                     .iter()
                     .map(|(r, o, s)| format!("{r}({o:?}->{s:?})"))
                     .collect();
-                false_positives.push(format!("{} [{}]: {}", case.id, case.category, summary.join(", ")));
+                false_positives.push(format!(
+                    "{} [{}]: {}",
+                    case.id,
+                    case.category,
+                    summary.join(", ")
+                ));
             }
         } else {
             error_cases += 1;

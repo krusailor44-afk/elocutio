@@ -2125,7 +2125,9 @@ async fn check_text_local(
             continue;
         }
         let (category, category_label, subcategory, color_hex) = match edit.category {
-            elocutio_core::Category::Grammar => ("correctness", "Correctness", "Grammar", "#E5484D"),
+            elocutio_core::Category::Grammar => {
+                ("correctness", "Correctness", "Grammar", "#E5484D")
+            }
             elocutio_core::Category::Conciseness => {
                 ("clarity", "Clarity", "Conciseness", "#2563EB")
             }

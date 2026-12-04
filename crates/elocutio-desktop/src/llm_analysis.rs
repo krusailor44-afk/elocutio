@@ -145,8 +145,8 @@ pub async fn analyze_text_with_config(
             for suggestion in parsed.suggestions {
                 let char_start = paragraph_char_start
                     + utf16_to_char(&paragraph.text, suggestion.span.utf16_start);
-                let char_end =
-                    paragraph_char_start + utf16_to_char(&paragraph.text, suggestion.span.utf16_end);
+                let char_end = paragraph_char_start
+                    + utf16_to_char(&paragraph.text, suggestion.span.utf16_end);
                 local_suggestions.push((char_start, char_end, suggestion));
             }
             Ok::<_, String>((paragraph.id, completion, parsed.rejected, local_suggestions))

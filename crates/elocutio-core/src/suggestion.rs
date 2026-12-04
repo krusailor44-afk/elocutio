@@ -272,6 +272,9 @@ mod tests {
             category: Category::Spelling,
             severity: Severity::High,
             explanation: "Misspelling of 'there'.".into(),
+            alternatives: Vec::new(),
+            example_correct: None,
+            example_incorrect: None,
             resolution: Resolution::Exact,
             confidence: 1.0,
         }

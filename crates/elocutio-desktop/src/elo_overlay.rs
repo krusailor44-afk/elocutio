@@ -2479,7 +2479,8 @@ pub fn verify_or_remap_span(
             continue;
         }
         let before_ok = before_tail.is_empty()
-            || (start >= before_tail.len() && chars[start - before_tail.len()..start] == before_tail[..]);
+            || (start >= before_tail.len()
+                && chars[start - before_tail.len()..start] == before_tail[..]);
         let after_ok = after_head.is_empty()
             || (end + after_head.len() <= chars.len()
                 && chars[end..end + after_head.len()] == after_head[..]);
@@ -3185,11 +3186,8 @@ fn run_overlay_loop(
             for (rule_name, lints) in organized.iter_mut() {
                 ignored_lints.remove_ignored(lints, &doc);
                 lints.retain(|lint| {
-                    !elocutio_analysis::is_in_quoted_range(
-                        lint.span.start,
-                        lint.span.end,
-                        &quoted,
-                    ) && !(rule_name == "PronounVerbAgreement" && lint.suggestions.is_empty())
+                    !elocutio_analysis::is_in_quoted_range(lint.span.start, lint.span.end, &quoted)
+                        && !(rule_name == "PronounVerbAgreement" && lint.suggestions.is_empty())
                 });
             }
             organized
@@ -3495,8 +3493,7 @@ fn run_overlay_loop(
                         elocutio_core::Category::Grammar => {
                             ("correctness", "Correctness", "Grammar", "#E5484D")
                         }
-                        elocutio_core::Category::Conciseness
-                        | elocutio_core::Category::Clarity => {
+                        elocutio_core::Category::Conciseness | elocutio_core::Category::Clarity => {
                             ("clarity", "Clarity", "Conciseness", "#2563EB")
                         }
                         elocutio_core::Category::WordChoice => {
