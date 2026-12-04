@@ -142,6 +142,7 @@ pub fn application_message_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool {
         apply_elo_alert,
         dismiss_elo_alert,
         disable_elo_rule,
+        ignore_elo_phrase,
         set_lint_rule_enabled,
         get_personalization_db_status,
         get_writing_analytics,
@@ -152,6 +153,7 @@ pub fn application_message_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool {
         elo_rewrite_focused_text,
         apply_elo_field_rewrite,
         set_elo_overlay_input_focus,
+        get_text_metrics,
     ]
 }
 
@@ -1872,6 +1874,9 @@ struct LocalLintItem {
     context_before: String,
     context_after: String,
     suggestions: Vec<LocalLintSuggestion>,
+    source: String,
+    example_incorrect: Option<String>,
+    example_correct: Option<String>,
 }
 
 /// Runs the local Harper linter on `text` for the in-app Inline Writing Studio.
@@ -1917,7 +1922,7 @@ async fn check_text_local(
         std::sync::Mutex<Option<StudioLinterCacheEntry>>,
     > = std::sync::OnceLock::new();
 
-    let ignored_lints = {
+    let (ignored_lints, disabled_local_rules) = {
         use harper_core::spell::Dictionary;
         let cfg = config.lock().await;
         // The linter is rebuilt when the dictionary's contents change, not
@@ -1947,8 +1952,24 @@ async fn check_text_local(
             let linter = cfg.create_linter();
             *guard = Some((dialect, dict_fingerprint, rule_epoch, linter, dict));
         }
-        cfg.ignored_lints.clone()
+        let disabled_local: std::collections::HashSet<&'static str> = [
+            "LocalPronounVerbAgreement",
+            "LocalCountNounFewer",
+            "LocalYourYoure",
+            "LocalWordChoiceNominalization",
+            "LocalConciseSubordinator",
+            "LocalConciseTimePhrase",
+            "LocalConciseConditional",
+            "LocalWordChoiceQuantifier",
+            "LocalConciseModal",
+            "LocalConciseInfinitive",
+        ]
+        .into_iter()
+        .filter(|rule| !cfg.is_rule_enabled(rule))
+        .collect();
+        (cfg.ignored_lints.clone(), disabled_local)
     };
+    let muted_phrases = Config::load_muted_phrases();
 
     // Linting a long document takes real CPU time, so it runs on the blocking
     // pool rather than an async worker. A panic inside the linter poisons the
@@ -2041,7 +2062,7 @@ async fn check_text_local(
                 .replace('\n', " ");
 
             let repl = suggestion.replacement.clone();
-            let suggestions = vec![if repl.is_empty() {
+            let mut suggestions = vec![if repl.is_empty() {
                 LocalLintSuggestion {
                     kind: "remove".to_string(),
                     label: "Remove".to_string(),
@@ -2054,6 +2075,15 @@ async fn check_text_local(
                     text: repl,
                 }
             }];
+            for alt in &suggestion.alternatives {
+                if !alt.is_empty() && suggestions.iter().all(|s| s.text != *alt) {
+                    suggestions.push(LocalLintSuggestion {
+                        kind: "replace".to_string(),
+                        label: alt.clone(),
+                        text: alt.clone(),
+                    });
+                }
+            }
 
             raw_items.push(LocalLintItem {
                 id: format!(
@@ -2073,17 +2103,91 @@ async fn check_text_local(
                 context_before,
                 context_after,
                 suggestions,
+                source: "llm".to_string(),
+                example_incorrect: suggestion.example_incorrect,
+                example_correct: suggestion.example_correct,
             });
         }
     }
 
-    // 2. Local Harper lints (non-overlapping, with context-blind SpellCheck suppressed when AI cache is loaded)
+    let quoted_ranges = elocutio_analysis::quoted_char_ranges(&text);
+
+    // 2. Supplemental deterministic local rules (quotation-aware, high-confidence)
+    for edit in elocutio_analysis::supplemental_local_edits(&text) {
+        if disabled_local_rules.contains(edit.rule_name)
+            || muted_phrases.contains(&edit.original.to_ascii_lowercase())
+            || edit.char_end > source_chars.len()
+            || edit.char_start >= edit.char_end
+            || raw_items
+                .iter()
+                .any(|existing| existing.start < edit.char_end && edit.char_start < existing.end)
+        {
+            continue;
+        }
+        let (category, category_label, subcategory, color_hex) = match edit.category {
+            elocutio_core::Category::Grammar => ("correctness", "Correctness", "Grammar", "#E5484D"),
+            elocutio_core::Category::Conciseness => {
+                ("clarity", "Clarity", "Conciseness", "#2563EB")
+            }
+            elocutio_core::Category::WordChoice => {
+                ("engagement", "Engagement", "Word choice", "#10B981")
+            }
+            _ => ("correctness", "Correctness", "Grammar", "#E5484D"),
+        };
+        let before_start = edit.char_start.saturating_sub(42);
+        let after_end = (edit.char_end + 42).min(source_chars.len());
+        let context_before: String = source_chars[before_start..edit.char_start]
+            .iter()
+            .collect::<String>()
+            .replace('\n', " ");
+        let context_after: String = source_chars[edit.char_end..after_end]
+            .iter()
+            .collect::<String>()
+            .replace('\n', " ");
+        let suggestions = edit
+            .replacements
+            .into_iter()
+            .map(|repl| LocalLintSuggestion {
+                kind: "replace".to_string(),
+                label: repl.clone(),
+                text: repl,
+            })
+            .collect();
+        raw_items.push(LocalLintItem {
+            id: format!("{}:{}:{}", edit.rule_name, edit.char_start, edit.char_end),
+            rule_name: edit.rule_name.to_string(),
+            kind: subcategory.to_string(),
+            category: category.to_string(),
+            category_label: category_label.to_string(),
+            subcategory: subcategory.to_string(),
+            color: color_hex.to_string(),
+            start: edit.char_start,
+            end: edit.char_end,
+            original: edit.original,
+            message: edit.explanation,
+            context_before,
+            context_after,
+            suggestions,
+            source: "local".to_string(),
+            example_incorrect: edit.example_incorrect,
+            example_correct: edit.example_correct,
+        });
+    }
+
+    // 3. Local Harper lints (non-overlapping, with context-blind SpellCheck suppressed when AI cache is loaded)
     for (rule_name, lints) in organized_lints {
         if has_fresh_llm_cache && rule_name == "SpellCheck" {
             continue;
         }
         for mut lint in lints {
-            if lint.span.is_empty() || lint.span.end > source_chars.len() {
+            if lint.span.is_empty()
+                || lint.span.end > source_chars.len()
+                || elocutio_analysis::is_in_quoted_range(
+                    lint.span.start,
+                    lint.span.end,
+                    &quoted_ranges,
+                )
+            {
                 continue;
             }
             if raw_items
@@ -2095,7 +2199,13 @@ async fn check_text_local(
             if rule_name == "SpellCheck" && lint.suggestions.len() > 3 {
                 lint.suggestions.truncate(3);
             }
+            if lint.suggestions.is_empty() && rule_name == "PronounVerbAgreement" {
+                continue;
+            }
             let original = lint.get_str(source_chars);
+            if muted_phrases.contains(&original.to_ascii_lowercase()) {
+                continue;
+            }
             let (category, category_label, subcategory, color_hex) = match lint.lint_kind {
                 harper_core::linting::LintKind::Spelling | harper_core::linting::LintKind::Typo => {
                     ("correctness", "Correctness", "Spelling", "#E5484D")
@@ -2180,6 +2290,11 @@ async fn check_text_local(
                 })
                 .collect();
 
+            let (example_incorrect, example_correct) =
+                elocutio_analysis::grammar_example_for_rule(&rule_name)
+                    .map(|(a, b)| (Some(a.to_string()), Some(b.to_string())))
+                    .unwrap_or((None, None));
+
             raw_items.push(LocalLintItem {
                 id: format!("{}:{}:{}", rule_name, lint.span.start, lint.span.end),
                 rule_name: rule_name.clone(),
@@ -2195,6 +2310,9 @@ async fn check_text_local(
                 context_before,
                 context_after,
                 suggestions,
+                source: "local".to_string(),
+                example_incorrect,
+                example_correct,
             });
         }
     }
@@ -2275,6 +2393,13 @@ async fn disable_elo_rule(
     LINTER_RULE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::elo_overlay::request_refresh();
     Ok(())
+}
+
+#[tauri::command]
+fn ignore_elo_phrase(phrase: String) -> Result<bool, String> {
+    let changed = Config::mute_phrase(&phrase)?;
+    crate::elo_overlay::request_refresh();
+    Ok(changed)
 }
 
 #[tauri::command]
@@ -2661,6 +2786,11 @@ async fn elo_rewrite_focused_text(
 #[tauri::command]
 fn apply_elo_field_rewrite(text: String) -> Result<bool, String> {
     crate::elo_overlay::request_replace_field_text(text)
+}
+
+#[tauri::command]
+fn get_text_metrics(text: String) -> elocutio_analysis::TextMetrics {
+    elocutio_analysis::compute_text_metrics(&text)
 }
 
 #[tauri::command]

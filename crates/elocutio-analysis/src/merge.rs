@@ -511,6 +511,9 @@ mod tests {
             explanation: "test".into(),
             resolution,
             confidence: resolution.confidence(),
+            alternatives: Vec::new(),
+            example_incorrect: None,
+            example_correct: None,
         }
     }
 

@@ -282,6 +282,15 @@ pub struct EloAlert {
     pub rect: EloRect,
     /// The whole-sentence correction this alert belongs to, when its sentence has one.
     pub sentence_fix_id: Option<String>,
+    /// `"local"` or `"llm"`.
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub example_incorrect: Option<String>,
+    #[serde(default)]
+    pub example_correct: Option<String>,
+    #[serde(default)]
+    pub revision: u64,
 }
 
 /// The text the user has selected in the active field.
@@ -335,6 +344,14 @@ pub struct EloOverlaySnapshot {
     pub tone: Option<String>,
     pub score: u32,
     pub word_count: usize,
+    #[serde(default)]
+    pub sentence_count: usize,
+    #[serde(default)]
+    pub readability_score: f64,
+    #[serde(default)]
+    pub readability_label: String,
+    #[serde(default)]
+    pub revision: u64,
     pub source_text: String,
     /// The selection in the active field; the widget only shows while there is one.
     pub selection: Option<EloSelection>,
@@ -2383,7 +2400,131 @@ fn remove_alert_from_snapshot(alert_id: &str) {
     }
 }
 
-type ActiveLints = Vec<(String, ActionableLint, Vec<Suggestion>)>;
+enum ActiveAlertEntry {
+    BrokerLint {
+        id: String,
+        actionable: ActionableLint,
+        suggestions: Vec<Suggestion>,
+        pid: i32,
+        revision: u64,
+        original: String,
+        context_before: String,
+        context_after: String,
+    },
+    SpanReplacement {
+        id: String,
+        rule_name: String,
+        category: String,
+        char_start: usize,
+        char_end: usize,
+        original: String,
+        context_before: String,
+        context_after: String,
+        replacements: Vec<String>,
+        pid: i32,
+        revision: u64,
+    },
+}
+
+impl ActiveAlertEntry {
+    fn id(&self) -> &str {
+        match self {
+            Self::BrokerLint { id, .. } | Self::SpanReplacement { id, .. } => id,
+        }
+    }
+}
+
+type ActiveLints = Vec<ActiveAlertEntry>;
+
+/// Verifies that `[expected_start, expected_end)` in `live_text` still holds `expected_original`,
+/// or uniquely remaps the span using surrounding context after an unrelated edit elsewhere.
+pub fn verify_or_remap_span(
+    live_text: &str,
+    expected_start: usize,
+    expected_end: usize,
+    expected_original: &str,
+    context_before: &str,
+    context_after: &str,
+) -> Option<(usize, usize)> {
+    let wanted: Vec<char> = expected_original.chars().collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = live_text.chars().collect();
+    if expected_end <= chars.len()
+        && expected_start < expected_end
+        && chars[expected_start..expected_end] == wanted[..]
+    {
+        return Some((expected_start, expected_end));
+    }
+
+    let before_tail: Vec<char> = context_before
+        .chars()
+        .rev()
+        .take(12)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let after_head: Vec<char> = context_after.chars().take(12).collect();
+
+    let mut matches = Vec::new();
+    let len = wanted.len();
+    if chars.len() < len {
+        return None;
+    }
+    for start in 0..=chars.len() - len {
+        let end = start + len;
+        if chars[start..end] != wanted[..] {
+            continue;
+        }
+        let before_ok = before_tail.is_empty()
+            || (start >= before_tail.len() && chars[start - before_tail.len()..start] == before_tail[..]);
+        let after_ok = after_head.is_empty()
+            || (end + after_head.len() <= chars.len()
+                && chars[end..end + after_head.len()] == after_head[..]);
+        if ((!before_tail.is_empty() || !after_head.is_empty()) && (before_ok || after_ok))
+            || (before_tail.is_empty() && after_head.is_empty())
+        {
+            matches.push((start, end));
+        }
+    }
+
+    if matches.len() == 1 {
+        Some(matches[0])
+    } else {
+        None
+    }
+}
+
+fn verify_live_target(
+    broker: &mut DynBroker,
+    expected_pid: i32,
+    expected_start: usize,
+    expected_end: usize,
+    expected_original: &str,
+    context_before: &str,
+    context_after: &str,
+) -> Option<(String, usize, usize)> {
+    if expected_pid > 0
+        && let Some(live_pid) = broker.focused_pid()
+        && live_pid != expected_pid
+    {
+        return None;
+    }
+    let live_text = broker
+        .active_field_text()
+        .or_else(|| broker.focused_text().ok().flatten().map(|ft| ft.text))?;
+    let (start, end) = verify_or_remap_span(
+        &live_text,
+        expected_start,
+        expected_end,
+        expected_original,
+        context_before,
+        context_after,
+    )?;
+    Some((live_text, start, end))
+}
 
 /// Runs one command from the frontend. Returns whether the field should be re-read right away.
 fn handle_command(
@@ -2397,7 +2538,7 @@ fn handle_command(
             alert_id,
             suggestion_index,
         } => {
-            let Some(pos) = active_lints.iter().position(|(id, _, _)| *id == alert_id) else {
+            let Some(pos) = active_lints.iter().position(|entry| entry.id() == alert_id) else {
                 if windows_debug_enabled() {
                     eprintln!(
                         "[elo-win-debug] ApplyAlert ignored: alert_id={alert_id:?} not in active_lints (len={})",
@@ -2406,21 +2547,92 @@ fn handle_command(
                 }
                 return false;
             };
-            let (_, mut actionable, suggestions) = active_lints.remove(pos);
-            if let Some(suggestion) = suggestions
-                .get(suggestion_index)
-                .cloned()
-                .or_else(|| suggestions.first().cloned())
-            {
-                if !broker.records_accepted_edit_on_apply() {
-                    let chars: Vec<char> = actionable.source_text.chars().collect();
-                    let original = actionable.lint.get_str(&chars);
-                    let replacement = suggestion_replacement(&original, &suggestion);
-                    let category = actionable.lint.lint_kind.to_string();
-                    let _ = crate::voice::record_accepted(&original, &replacement, &category);
+            let entry = active_lints.remove(pos);
+            match entry {
+                ActiveAlertEntry::BrokerLint {
+                    mut actionable,
+                    suggestions,
+                    pid,
+                    revision,
+                    original,
+                    context_before,
+                    context_after,
+                    ..
+                } => {
+                    let _ = revision;
+                    let Some((_, _, _)) = verify_live_target(
+                        broker,
+                        pid,
+                        actionable.lint.span.start,
+                        actionable.lint.span.end,
+                        &original,
+                        &context_before,
+                        &context_after,
+                    ) else {
+                        remove_alert_from_snapshot(&alert_id);
+                        return true;
+                    };
+                    if let Some(suggestion) = suggestions
+                        .get(suggestion_index)
+                        .cloned()
+                        .or_else(|| suggestions.first().cloned())
+                    {
+                        if !broker.records_accepted_edit_on_apply() {
+                            let chars: Vec<char> = actionable.source_text.chars().collect();
+                            let orig = actionable.lint.get_str(&chars);
+                            let replacement = suggestion_replacement(&orig, &suggestion);
+                            let category = actionable.lint.lint_kind.to_string();
+                            let _ = crate::voice::record_accepted(&orig, &replacement, &category);
+                        }
+                        actionable.apply_suggestion(suggestion);
+                        let _ = crate::voice::refresh_feedback();
+                    }
                 }
-                actionable.apply_suggestion(suggestion);
-                let _ = crate::voice::refresh_feedback();
+                ActiveAlertEntry::SpanReplacement {
+                    rule_name,
+                    category,
+                    char_start,
+                    char_end,
+                    original,
+                    context_before,
+                    context_after,
+                    replacements,
+                    pid,
+                    revision,
+                    ..
+                } => {
+                    let _ = revision;
+                    let Some((live_text, start, end)) = verify_live_target(
+                        broker,
+                        pid,
+                        char_start,
+                        char_end,
+                        &original,
+                        &context_before,
+                        &context_after,
+                    ) else {
+                        remove_alert_from_snapshot(&alert_id);
+                        return true;
+                    };
+                    if let Some(replacement) = replacements
+                        .get(suggestion_index)
+                        .cloned()
+                        .or_else(|| replacements.first().cloned())
+                    {
+                        let edit = SpanEdit {
+                            start,
+                            end,
+                            text: replacement.clone(),
+                            voice_replacement: Some(replacement),
+                            category,
+                            rule_name: Box::leak(rule_name.into_boxed_str()),
+                        };
+                        if let Err(error) = broker.replace_target_span(&live_text, edit) {
+                            eprintln!("Could not apply alert replacement: {error}");
+                        }
+                        let _ = crate::voice::refresh_feedback();
+                    }
+                }
             }
             if let Ok(cfg) = config.try_lock() {
                 let _ = crate::personalization_db::sync_and_status(&cfg);
@@ -2439,7 +2651,7 @@ fn handle_command(
             true
         }
         OverlayCommand::ApplySentenceFix { fix_id } => {
-            let (fix, source_text) = {
+            let fix = {
                 let mut guard = lock_state();
                 let found_idx = guard
                     .snapshot
@@ -2456,7 +2668,7 @@ fn handle_command(
                         guard.frontend_card_rect = None;
                     }
                 }
-                (fix, guard.snapshot.source_text.clone())
+                fix
             };
             let Some(fix) = fix else {
                 if windows_debug_enabled() {
@@ -2466,16 +2678,29 @@ fn handle_command(
                 }
                 return false;
             };
-            active_lints.retain(|(id, _, _)| !fix.alert_ids.contains(id));
+            active_lints.retain(|entry| !fix.alert_ids.contains(&entry.id().to_string()));
+            let pid = lock_state().snapshot.pid;
+            let Some((live_text, start, end)) = verify_live_target(
+                broker,
+                pid,
+                fix.char_start,
+                fix.char_end,
+                &fix.original,
+                "",
+                "",
+            ) else {
+                eprintln!("Sentence changed before correction could be applied");
+                return true;
+            };
             let edit = SpanEdit {
-                start: fix.char_start,
-                end: fix.char_end,
+                start,
+                end,
                 text: fix.corrected.clone(),
                 voice_replacement: Some(fix.corrected.clone()),
                 category: "SentenceCorrection".to_string(),
                 rule_name: "SentenceCorrection",
             };
-            if let Err(error) = broker.replace_target_span(&source_text, edit) {
+            if let Err(error) = broker.replace_target_span(&live_text, edit) {
                 eprintln!("Could not apply the sentence correction: {error}");
             }
             let _ = crate::voice::refresh_feedback();
@@ -2538,26 +2763,50 @@ fn dismiss_alert(
     active_lints: &mut ActiveLints,
     config: &Arc<AsyncMutex<Config>>,
 ) -> bool {
-    let Some(pos) = active_lints.iter().position(|(id, _, _)| id == alert_id) else {
+    let Some(pos) = active_lints.iter().position(|entry| entry.id() == alert_id) else {
         return false;
     };
-    let (_, actionable, suggestions) = active_lints.remove(pos);
-    let chars: Vec<char> = actionable.source_text.chars().collect();
-    let original = actionable.lint.get_str(&chars);
-    let category = actionable.lint.lint_kind.to_string();
-    let first_repl = suggestions
-        .first()
-        .map(|s| suggestion_replacement(&original, s))
-        .unwrap_or_default();
-    let _ = crate::voice::record_dismissed(&original, &first_repl, &category);
-    let _ = crate::voice::refresh_feedback();
-    crate::events::record_suggestion_event(
-        crate::events::EventKind::Dismissed,
-        &actionable.rule_name,
-        actionable.lint.span.len(),
-        0,
-    );
-    ignore_lint_in_config(config, actionable.lint, actionable.source_text);
+    match active_lints.remove(pos) {
+        ActiveAlertEntry::BrokerLint {
+            actionable,
+            suggestions,
+            ..
+        } => {
+            let chars: Vec<char> = actionable.source_text.chars().collect();
+            let original = actionable.lint.get_str(&chars);
+            let category = actionable.lint.lint_kind.to_string();
+            let first_repl = suggestions
+                .first()
+                .map(|s| suggestion_replacement(&original, s))
+                .unwrap_or_default();
+            let _ = crate::voice::record_dismissed(&original, &first_repl, &category);
+            let _ = crate::voice::refresh_feedback();
+            crate::events::record_suggestion_event(
+                crate::events::EventKind::Dismissed,
+                &actionable.rule_name,
+                actionable.lint.span.len(),
+                0,
+            );
+            ignore_lint_in_config(config, actionable.lint, actionable.source_text);
+        }
+        ActiveAlertEntry::SpanReplacement {
+            rule_name,
+            category,
+            original,
+            replacements,
+            ..
+        } => {
+            let first_repl = replacements.first().cloned().unwrap_or_default();
+            let _ = crate::voice::record_dismissed(&original, &first_repl, &category);
+            let _ = crate::voice::refresh_feedback();
+            crate::events::record_suggestion_event(
+                crate::events::EventKind::Dismissed,
+                &rule_name,
+                original.chars().count(),
+                0,
+            );
+        }
+    }
     remove_alert_from_snapshot(alert_id);
     true
 }
@@ -2769,6 +3018,7 @@ fn run_overlay_loop(
     let mut next_poll = Instant::now();
     let mut last_emitted_hash: u64 = 0;
     let mut last_observed_text_hash: Option<u64> = None;
+    let mut text_revision: u64 = 0;
     let mut window_movement = WindowMovementState::default();
     let mut cached_linter_state: Option<(
         harper_core::Dialect,
@@ -2931,8 +3181,16 @@ fn run_overlay_loop(
         let mut lint_callback = |text: &str| {
             let doc = Document::new_markdown_default(text, dictionary);
             let mut organized = linter.organized_lints(&doc);
-            for lints in organized.values_mut() {
+            let quoted = elocutio_analysis::quoted_char_ranges(text);
+            for (rule_name, lints) in organized.iter_mut() {
                 ignored_lints.remove_ignored(lints, &doc);
+                lints.retain(|lint| {
+                    !elocutio_analysis::is_in_quoted_range(
+                        lint.span.start,
+                        lint.span.end,
+                        &quoted,
+                    ) && !(rule_name == "PronounVerbAgreement" && lint.suggestions.is_empty())
+                });
             }
             organized
         };
@@ -2981,6 +3239,7 @@ fn run_overlay_loop(
         #[cfg(not(target_os = "windows"))]
         sync_overlay_window_to_display(app, mon_x, mon_y, mon_w, mon_h, main_h, app_changed);
 
+        let target_pid = broker.focused_pid().unwrap_or(0);
         let mut new_active_lints: ActiveLints = Vec::new();
         let mut alerts: Vec<EloAlert> = Vec::new();
         let mut source_text = String::new();
@@ -3048,7 +3307,13 @@ fn run_overlay_loop(
                     continue;
                 }
 
+                let (example_incorrect, example_correct) =
+                    elocutio_analysis::grammar_example_for_rule(&actionable.rule_name)
+                        .map(|(a, b)| (Some(a.to_string()), Some(b.to_string())))
+                        .unwrap_or((None, None));
                 let rect = EloRect::from_rect(actionable.rect, mon_x, mon_y);
+                let char_start = actionable.lint.span.start;
+                let char_end = actionable.lint.span.end;
                 alerts.push(EloAlert {
                     id: id.clone(),
                     rule_name: actionable.rule_name.clone(),
@@ -3056,18 +3321,31 @@ fn run_overlay_loop(
                     category_label: category_label.to_string(),
                     subcategory: subcategory.to_string(),
                     color: color.to_string(),
-                    original,
+                    original: original.clone(),
                     message: actionable.lint.message.clone(),
-                    context_before,
-                    context_after,
+                    context_before: context_before.clone(),
+                    context_after: context_after.clone(),
                     suggestions,
-                    char_start: actionable.lint.span.start,
-                    char_end: actionable.lint.span.end,
+                    char_start,
+                    char_end,
                     rect,
                     sentence_fix_id: None,
+                    source: "local".to_string(),
+                    example_incorrect,
+                    example_correct,
+                    revision: text_revision,
                 });
 
-                new_active_lints.push((id, actionable, raw_suggestions));
+                new_active_lints.push(ActiveAlertEntry::BrokerLint {
+                    id,
+                    actionable,
+                    suggestions: raw_suggestions,
+                    pid: target_pid,
+                    revision: text_revision,
+                    original,
+                    context_before,
+                    context_after,
+                });
             }
         }
 
@@ -3076,6 +3354,230 @@ fn run_overlay_loop(
                 source_text = text;
             } else if let Ok(Some(ft)) = broker.focused_text() {
                 source_text = ft.text;
+            }
+        }
+
+        let current_text_hash = if has_active_field {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            source_text.hash(&mut hasher);
+            Some(hasher.finish())
+        } else {
+            None
+        };
+        if current_text_hash != last_observed_text_hash {
+            text_revision = text_revision.saturating_add(1);
+            for alert in &mut alerts {
+                alert.revision = text_revision;
+            }
+        }
+
+        // Merge supplemental deterministic local rules (subject-verb, less/fewer, word choice, conciseness).
+        if has_active_field && !source_text.is_empty() {
+            let source_chars: Vec<char> = source_text.chars().collect();
+            let fallback_rect = raw_field_rect
+                .map(|r| EloRect::from_rect(r, mon_x, mon_y))
+                .unwrap_or_default();
+
+            for edit in elocutio_analysis::supplemental_local_edits(&source_text) {
+                if edit.char_end > source_chars.len()
+                    || edit.char_start >= edit.char_end
+                    || alerts.iter().any(|existing| {
+                        edit.char_start < existing.char_end && existing.char_start < edit.char_end
+                    })
+                {
+                    continue;
+                }
+                let (category, category_label, subcategory, color) = match edit.category {
+                    elocutio_core::Category::Grammar => {
+                        ("correctness", "Correctness", "Grammar", "#E5484D")
+                    }
+                    elocutio_core::Category::Conciseness => {
+                        ("clarity", "Clarity", "Conciseness", "#2563EB")
+                    }
+                    elocutio_core::Category::WordChoice => {
+                        ("engagement", "Engagement", "Word choice", "#10B981")
+                    }
+                    _ => ("correctness", "Correctness", "Grammar", "#E5484D"),
+                };
+                let (context_before, context_after) =
+                    extract_context_snippets(&source_chars, edit.char_start, edit.char_end);
+                let suggestions: Vec<EloSuggestion> = edit
+                    .replacements
+                    .iter()
+                    .map(|repl| EloSuggestion {
+                        kind: "replace".to_string(),
+                        label: repl.clone(),
+                        replacement: repl.clone(),
+                    })
+                    .collect();
+                let id = format!("{}:{}:{}", edit.rule_name, edit.char_start, edit.char_end);
+                alerts.push(EloAlert {
+                    id: id.clone(),
+                    rule_name: edit.rule_name.to_string(),
+                    category: category.to_string(),
+                    category_label: category_label.to_string(),
+                    subcategory: subcategory.to_string(),
+                    color: color.to_string(),
+                    original: edit.original.clone(),
+                    message: edit.explanation,
+                    context_before: context_before.clone(),
+                    context_after: context_after.clone(),
+                    suggestions,
+                    char_start: edit.char_start,
+                    char_end: edit.char_end,
+                    rect: EloRect {
+                        x: fallback_rect.x,
+                        y: fallback_rect.y,
+                        width: 0.0,
+                        height: 0.0,
+                    },
+                    sentence_fix_id: None,
+                    source: "local".to_string(),
+                    example_incorrect: edit.example_incorrect,
+                    example_correct: edit.example_correct,
+                    revision: text_revision,
+                });
+                new_active_lints.push(ActiveAlertEntry::SpanReplacement {
+                    id,
+                    rule_name: edit.rule_name.to_string(),
+                    category: category.to_string(),
+                    char_start: edit.char_start,
+                    char_end: edit.char_end,
+                    original: edit.original,
+                    context_before,
+                    context_after,
+                    replacements: edit.replacements,
+                    pid: target_pid,
+                    revision: text_revision,
+                });
+            }
+
+            // Merge fresh or safely remapped LLM suggestions from llm_cache.
+            let live_llm_hash = crate::llm_cache::text_hash(&source_text);
+            if let Ok(Some(cached)) = crate::llm_cache::read()
+                && (cached.pid == target_pid || cached.pid == 0)
+            {
+                let exact_hash = cached.text_hash == live_llm_hash;
+                for suggestion in cached.suggestions {
+                    let (char_start, char_end) = if exact_hash {
+                        (suggestion.char_start, suggestion.char_end)
+                    } else if let Some(remapped) = verify_or_remap_span(
+                        &source_text,
+                        suggestion.char_start,
+                        suggestion.char_end,
+                        &suggestion.original,
+                        "",
+                        "",
+                    ) {
+                        remapped
+                    } else {
+                        continue;
+                    };
+                    if char_end > source_chars.len()
+                        || char_start >= char_end
+                        || alerts.iter().any(|existing| {
+                            char_start < existing.char_end && existing.char_start < char_end
+                        })
+                    {
+                        continue;
+                    }
+                    let (category, category_label, subcategory, color) = match suggestion.category {
+                        elocutio_core::Category::Spelling => {
+                            ("correctness", "Correctness", "Spelling", "#E5484D")
+                        }
+                        elocutio_core::Category::Punctuation => {
+                            ("correctness", "Correctness", "Punctuation", "#E5484D")
+                        }
+                        elocutio_core::Category::Capitalization => {
+                            ("correctness", "Correctness", "Capitalization", "#E5484D")
+                        }
+                        elocutio_core::Category::Grammar => {
+                            ("correctness", "Correctness", "Grammar", "#E5484D")
+                        }
+                        elocutio_core::Category::Conciseness
+                        | elocutio_core::Category::Clarity => {
+                            ("clarity", "Clarity", "Conciseness", "#2563EB")
+                        }
+                        elocutio_core::Category::WordChoice => {
+                            ("engagement", "Engagement", "Word choice", "#10B981")
+                        }
+                        elocutio_core::Category::Tone => {
+                            ("delivery", "Delivery", "Tone", "#7C3AED")
+                        }
+                        elocutio_core::Category::Style
+                        | elocutio_core::Category::Consistency
+                        | elocutio_core::Category::Formatting => {
+                            ("style", "Style guide", "Style", "#191F70")
+                        }
+                    };
+                    let (context_before, context_after) =
+                        extract_context_snippets(&source_chars, char_start, char_end);
+                    let mut replacements = vec![suggestion.replacement.clone()];
+                    let mut suggestions = vec![if suggestion.replacement.is_empty() {
+                        EloSuggestion {
+                            kind: "remove".to_string(),
+                            label: "Remove".to_string(),
+                            replacement: String::new(),
+                        }
+                    } else {
+                        EloSuggestion {
+                            kind: "replace".to_string(),
+                            label: suggestion.replacement.clone(),
+                            replacement: suggestion.replacement.clone(),
+                        }
+                    }];
+                    for alt in &suggestion.alternatives {
+                        if !alt.is_empty() && !replacements.contains(alt) {
+                            replacements.push(alt.clone());
+                            suggestions.push(EloSuggestion {
+                                kind: "replace".to_string(),
+                                label: alt.clone(),
+                                replacement: alt.clone(),
+                            });
+                        }
+                    }
+                    let id = format!("llm:{}:{}:{}", category, char_start, char_end);
+                    alerts.push(EloAlert {
+                        id: id.clone(),
+                        rule_name: format!("llm:{category}"),
+                        category: category.to_string(),
+                        category_label: category_label.to_string(),
+                        subcategory: subcategory.to_string(),
+                        color: color.to_string(),
+                        original: suggestion.original.clone(),
+                        message: suggestion.explanation,
+                        context_before: context_before.clone(),
+                        context_after: context_after.clone(),
+                        suggestions,
+                        char_start,
+                        char_end,
+                        rect: EloRect {
+                            x: fallback_rect.x,
+                            y: fallback_rect.y,
+                            width: 0.0,
+                            height: 0.0,
+                        },
+                        sentence_fix_id: None,
+                        source: "llm".to_string(),
+                        example_incorrect: suggestion.example_incorrect,
+                        example_correct: suggestion.example_correct,
+                        revision: text_revision,
+                    });
+                    new_active_lints.push(ActiveAlertEntry::SpanReplacement {
+                        id,
+                        rule_name: format!("llm:{category}"),
+                        category: category.to_string(),
+                        char_start,
+                        char_end,
+                        original: suggestion.original,
+                        context_before,
+                        context_after,
+                        replacements,
+                        pid: target_pid,
+                        revision: text_revision,
+                    });
+                }
             }
         }
 
@@ -3092,7 +3594,8 @@ fn run_overlay_loop(
                 rect: EloRect::from_rect(selection.rect, mon_x, mon_y),
             });
 
-        let word_count = source_text.split_whitespace().count();
+        let metrics = elocutio_analysis::compute_text_metrics(&source_text);
+        let word_count = metrics.word_count;
         let score = calculate_writing_score(word_count, &alerts);
         suggestion_count.set(alerts.len());
         active_lints = new_active_lints;
@@ -3103,16 +3606,6 @@ fn run_overlay_loop(
             .iter()
             .map(|r| EloRect::from_rect(*r, mon_x, mon_y))
             .collect();
-
-        let target_pid = broker.focused_pid().unwrap_or(0);
-        let current_text_hash = if has_active_field {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            source_text.hash(&mut hasher);
-            Some(hasher.finish())
-        } else {
-            None
-        };
 
         let (snapshot, dismissed_by_typing) = {
             let mut guard = lock_state();
@@ -3152,6 +3645,10 @@ fn run_overlay_loop(
                 tone,
                 score,
                 word_count,
+                sentence_count: metrics.sentence_count,
+                readability_score: metrics.readability_score,
+                readability_label: metrics.readability_label,
+                revision: text_revision,
                 source_text,
                 selection,
                 sentence_fixes,
@@ -3340,6 +3837,10 @@ mod tests {
             char_end: end,
             rect: EloRect::default(),
             sentence_fix_id: None,
+            source: "local".to_string(),
+            example_incorrect: None,
+            example_correct: None,
+            revision: 1,
         }
     }
 
@@ -3533,6 +4034,10 @@ mod tests {
             char_end: 5,
             rect: rect(120.0, 200.0, 48.0, 18.0),
             sentence_fix_id: None,
+            source: "local".to_string(),
+            example_incorrect: None,
+            example_correct: None,
+            revision: 1,
         });
 
         // Lints exist in the active field, but cursor is elsewhere -> hidden.
@@ -3936,5 +4441,43 @@ mod tests {
         // OS-reported moving/resizing flag also suppresses and resets on new hwnd.
         assert!(tracker.observe(42, moved, true, t0 + Duration::from_secs(1)));
         assert!(!tracker.observe(99, initial, false, t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn verify_or_remap_span_handles_exact_shift_ambiguous_and_stale() {
+        // Exact match at original span
+        assert_eq!(
+            verify_or_remap_span("We is ready.", 3, 5, "is", "We ", " ready."),
+            Some((3, 5))
+        );
+
+        // Unrelated edit before the suggestion shifts offsets uniquely via context
+        assert_eq!(
+            verify_or_remap_span("Today, We is ready.", 3, 5, "is", "We ", " ready."),
+            Some((10, 12))
+        );
+
+        // Ambiguous repeated phrase with identical context is rejected
+        assert_eq!(
+            verify_or_remap_span("We is ready and We is ready.", 3, 5, "is", "We ", " ready."),
+            Some((3, 5))
+        );
+        assert_eq!(
+            verify_or_remap_span(
+                "Note: We is ready and We is ready.",
+                3,
+                5,
+                "is",
+                "We ",
+                " ready."
+            ),
+            None
+        );
+
+        // Text changed inside the span -> rejected
+        assert_eq!(
+            verify_or_remap_span("We are ready.", 3, 5, "is", "We ", " ready."),
+            None
+        );
     }
 }

@@ -462,6 +462,45 @@ impl Config {
             .with_lint_config(self.lint_config.clone())
     }
 
+    pub fn is_rule_enabled(&self, rule_name: &str) -> bool {
+        self.lint_config.is_rule_enabled(rule_name)
+    }
+
+    pub fn load_muted_phrases() -> std::collections::BTreeSet<String> {
+        let Some(path) = Self::folder_path().map(|folder| folder.join("muted-phrases.txt")) else {
+            return std::collections::BTreeSet::new();
+        };
+        let Ok(contents) = fs::read_to_string(path) else {
+            return std::collections::BTreeSet::new();
+        };
+        contents
+            .lines()
+            .map(|line| line.trim().to_ascii_lowercase())
+            .filter(|line| !line.is_empty())
+            .collect()
+    }
+
+    pub fn mute_phrase(phrase: &str) -> Result<bool, String> {
+        let normalized = phrase.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Ok(false);
+        }
+        let Some(folder) = Self::folder_path() else {
+            return Err("Could not find the application support directory.".to_string());
+        };
+        fs::create_dir_all(&folder)
+            .map_err(|error| format!("Could not create config directory: {error}"))?;
+        let path = folder.join("muted-phrases.txt");
+        let mut set = Self::load_muted_phrases();
+        let inserted = set.insert(normalized);
+        if inserted {
+            let body = set.into_iter().collect::<Vec<_>>().join("\n");
+            fs::write(path, body)
+                .map_err(|error| format!("Could not save muted phrases: {error}"))?;
+        }
+        Ok(inserted)
+    }
+
     #[allow(dead_code)]
     pub fn folder_path() -> Option<PathBuf> {
         dirs::config_dir().map(|path| path.join("elocutio"))

@@ -830,6 +830,9 @@ pub fn expected_to_suggestion(item: &GoldenItem, expected: &ExpectedEdit) -> Sug
         explanation: "golden expectation".into(),
         resolution: Resolution::Exact,
         confidence: Resolution::Exact.confidence(),
+        alternatives: Vec::new(),
+        example_incorrect: None,
+        example_correct: None,
     }
 }
 

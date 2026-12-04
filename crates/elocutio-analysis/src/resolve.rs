@@ -25,6 +25,12 @@ pub struct RawEdit {
     pub severity: Severity,
     #[serde(default)]
     pub explanation: String,
+    #[serde(default)]
+    pub alternatives: Vec<String>,
+    #[serde(default)]
+    pub example_incorrect: Option<String>,
+    #[serde(default)]
+    pub example_correct: Option<String>,
 }
 
 /// Normalise a model-supplied enum label: lowercase, `snake_case`.
@@ -413,10 +419,32 @@ fn build_suggestion(
         return Err(ResolveError::NoMatch);
     }
 
+    let original = paragraph[byte_start..byte_end].to_string();
+    let alternatives = edit
+        .alternatives
+        .iter()
+        .map(|alt| alt.trim().to_string())
+        .filter(|alt| !alt.is_empty() && alt != &edit.replacement && alt != &original)
+        .take(1)
+        .collect();
+    let (example_incorrect, example_correct) = match (
+        edit.example_incorrect
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        edit.example_correct
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        (Some(inc), Some(cor)) if inc != cor => (Some(inc.to_string()), Some(cor.to_string())),
+        _ => (None, None),
+    };
+
     Ok(Suggestion {
         id: format!("{paragraph_id}:{id}"),
         span: text_span(paragraph, byte_start, byte_end),
-        original: paragraph[byte_start..byte_end].to_string(),
+        original,
         replacement: edit.replacement.clone(),
         category: edit.category,
         severity: edit.severity,
@@ -425,6 +453,9 @@ fn build_suggestion(
         // The resolver's own confidence, derived from the matching strategy
         // that succeeded. Never a model-reported value.
         confidence: resolution.confidence(),
+        alternatives,
+        example_incorrect,
+        example_correct,
     })
 }
 
@@ -508,6 +539,9 @@ mod tests {
             category: Category::Grammar,
             severity: Severity::High,
             explanation: "Test edit.".into(),
+            alternatives: Vec::new(),
+            example_incorrect: None,
+            example_correct: None,
         }
     }
 

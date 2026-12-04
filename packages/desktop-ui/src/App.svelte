@@ -46,6 +46,9 @@
     rect: EloRect;
     // The whole-sentence correction this alert belongs to, when its sentence has one.
     sentence_fix_id?: string | null;
+    source?: string;
+    example_incorrect?: string | null;
+    example_correct?: string | null;
   }
 
   interface EloSelection {
@@ -84,6 +87,9 @@
     tone: string | null;
     score: number;
     word_count: number;
+    sentence_count?: number;
+    readability_score?: number;
+    readability_label?: string;
     source_text: string;
     // The widget only shows while text is selected; optional for older builds.
     selection?: EloSelection | null;
@@ -122,6 +128,9 @@
     context_before: string;
     context_after: string;
     suggestions: LocalLintSuggestion[];
+    source?: string;
+    example_incorrect?: string | null;
+    example_correct?: string | null;
   }
 
   interface IntegrationItem {
@@ -331,6 +340,17 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
   let editorSelectedLintId = $state<string | null>(null);
   let editorCategoryFilter = $state<string>("all");
   let editorTone = $state<string>("Neutral");
+  let editorMetrics = $state<{
+    word_count: number;
+    sentence_count: number;
+    readability_score: number;
+    readability_label: string;
+  }>({
+    word_count: 0,
+    sentence_count: 0,
+    readability_score: 0,
+    readability_label: "Not enough text",
+  });
   let editorInlineCardPos = $state<{ x: number; y: number } | null>(null);
   let editorInlineCardMode = $state<"mini" | "rewrite">("mini");
   let editorStatusMsg = $state<string | null>(null);
@@ -1491,6 +1511,17 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
     }
   }
 
+  async function ignoreOverlayPhrase(phrase: string, alertId: string) {
+    overlayMoreMenuOpen = false;
+    try {
+      await invoke("ignore_elo_phrase", { phrase });
+      await invoke("dismiss_elo_alert", { alertId });
+      await refreshOverlaySnapshot();
+    } catch {
+      // Ignore
+    }
+  }
+
   async function openStudioFromOverlay(tab: StudioTab, importFocusedText = false) {
     overlayPopoverMode = "closed";
     syncOverlayRegions();
@@ -1706,14 +1737,28 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
       applyEditorLintResults(items, text);
 
       if (text.trim().length > 0) {
-        const toneResp = await invoke<{
-          label: string;
-          confidence: number;
-        }>("detect_text_tone", { text });
-        if (editorText === text) editorTone = toneResp.label;
+        const [toneResp, metricsResp] = await Promise.all([
+          invoke<{ label: string; confidence: number }>("detect_text_tone", { text }),
+          invoke<{
+            word_count: number;
+            sentence_count: number;
+            readability_score: number;
+            readability_label: string;
+          }>("get_text_metrics", { text }),
+        ]);
+        if (editorText === text) {
+          editorTone = toneResp.label;
+          editorMetrics = metricsResp;
+        }
         scheduleStudioAiAnalysis(text);
       } else {
         editorTone = "Neutral";
+        editorMetrics = {
+          word_count: 0,
+          sentence_count: 0,
+          readability_score: 0,
+          readability_label: "Not enough text",
+        };
       }
     } catch {
       // Ignore
@@ -1956,6 +2001,16 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
     try {
       await invoke("disable_elo_rule", { ruleName });
       lintRules = await invoke<LintRuleView[]>("get_lint_rules");
+      dismissEditorLint(lintId);
+      await runEditorCheck();
+    } catch {
+      // Ignore
+    }
+  }
+
+  async function ignoreEditorPhrase(phrase: string, lintId: string) {
+    try {
+      await invoke("ignore_elo_phrase", { phrase });
       dismissEditorLint(lintId);
       await runEditorCheck();
     } catch {
@@ -3203,6 +3258,16 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
 
               <p class="elo-alert-explanation">{activeOverlayAlert.message}</p>
 
+              {#if activeOverlayAlert.example_incorrect && activeOverlayAlert.example_correct}
+                <div
+                  class="elo-example-box"
+                  style="font-size: 11px; opacity: 0.85; margin: 4px 0 8px; padding: 6px 8px; border-radius: 6px; background: rgba(25,31,112,0.05);"
+                >
+                  <div><strong>Incorrect:</strong> {activeOverlayAlert.example_incorrect}</div>
+                  <div><strong>Correct:</strong> {activeOverlayAlert.example_correct}</div>
+                </div>
+              {/if}
+
               <div class="elo-alert-actions">
                 <div class="elo-primary-actions">
                   {#if activeOverlayAlert.suggestions.length > 0}
@@ -3261,6 +3326,13 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
                           Add "{activeOverlayAlert.original}" to dictionary
                         </button>
                       {/if}
+                      <button
+                        type="button"
+                        onclick={() =>
+                          ignoreOverlayPhrase(activeOverlayAlert.original, activeOverlayAlert.id)}
+                      >
+                        Ignore phrase "{activeOverlayAlert.original}"
+                      </button>
                       <button
                         type="button"
                         onclick={() =>
@@ -4017,10 +4089,12 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
               <div class="canvas-metrics">
                 <span class="tone-chip">Tone: {editorTone}</span>
                 <span>
-                  {editorWordCount} words · {editorCharCount} chars · ~{Math.max(
-                    1,
-                    Math.ceil(editorWordCount / 220),
-                  )} min read
+                  {editorWordCount} words · {editorCharCount} chars · {editorMetrics.sentence_count} sentences
+                  ·
+                  {editorMetrics.readability_label}
+                  {#if editorMetrics.word_count >= 8}
+                    ({editorMetrics.readability_score})
+                  {/if}
                 </span>
               </div>
             </footer>
@@ -4090,7 +4164,7 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
 
               <!-- 5 Interactive Dimension Tiles (Click to Filter Margin Notes) -->
               <div class="dimension-grid">
-                {#each [{ id: "correctness", short: "Proof", label: "Correctness", color: "#C84B31" }, { id: "clarity", short: "Clarity", label: "Clarity", color: "#191F70" }, { id: "engagement", short: "Verve", label: "Engagement", color: "#1E6F5C" }, { id: "delivery", short: "Tone", label: "Delivery", color: "#6D28D9" }, { id: "style", short: "Style", label: "Style guide", color: "#191F70" }] as cat}
+                {#each [{ id: "correctness", short: "Grammar", label: "Grammar & Spelling", color: "#C84B31" }, { id: "clarity", short: "Clarity", label: "Clarity", color: "#191F70" }, { id: "engagement", short: "Words", label: "Word Choice", color: "#1E6F5C" }, { id: "delivery", short: "Tone", label: "Tone", color: "#6D28D9" }, { id: "style", short: "Style", label: "Style guide", color: "#191F70" }] as cat}
                   {@const count = editorCategoryCounts[cat.id] ?? 0}
                   {@const catScore = editorCategoryScores[cat.id] ?? 100}
                   <button
@@ -4197,6 +4271,15 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
 
                       <p class="feed-card-explanation">{lint.message}</p>
 
+                      {#if lint.example_incorrect && lint.example_correct}
+                        <div
+                          style="font-size: 11px; opacity: 0.85; margin: 4px 0 8px; padding: 6px 8px; border-radius: 6px; background: rgba(25,31,112,0.05);"
+                        >
+                          <div><strong>Incorrect:</strong> {lint.example_incorrect}</div>
+                          <div><strong>Correct:</strong> {lint.example_correct}</div>
+                        </div>
+                      {/if}
+
                       <div class="feed-card-footer">
                         <div class="feed-card-btns">
                           {#if lint.suggestions[0]}
@@ -4232,15 +4315,23 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
                           <button
                             type="button"
                             class="note-text-action"
-                            title="Dismiss annotation"
+                            title="Dismiss this suggestion"
                             onclick={() => dismissEditorLint(lint.id)}
                           >
                             Dismiss
                           </button>
                           <button
                             type="button"
+                            class="note-text-action"
+                            title="Ignore this phrase"
+                            onclick={() => ignoreEditorPhrase(lint.original, lint.id)}
+                          >
+                            Ignore phrase
+                          </button>
+                          <button
+                            type="button"
                             class="elo-icon-btn"
-                            title="Mute this editorial rule"
+                            title="Ignore this rule"
                             onclick={() => disableEditorRule(lint.rule_name, lint.id)}
                           >
                             ⊘

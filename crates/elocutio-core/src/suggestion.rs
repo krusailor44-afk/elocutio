@@ -225,6 +225,16 @@ pub struct Suggestion {
     /// Always within `0.0..=1.0`.
     #[serde(default = "default_confidence")]
     pub confidence: f64,
+    /// Optional secondary alternatives when a second option offers a meaningful
+    /// choice in tone or emphasis (strongest replacement remains [`Self::replacement`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<String>,
+    /// Optional short incorrect example to help teach a grammar rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub example_incorrect: Option<String>,
+    /// Optional short correct example paired with [`Self::example_incorrect`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub example_correct: Option<String>,
 }
 
 impl Suggestion {

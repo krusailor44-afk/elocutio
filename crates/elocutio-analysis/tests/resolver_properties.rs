@@ -77,6 +77,9 @@ fn edit(original: &str, replacement: &str) -> RawEdit {
         category: Category::Grammar,
         severity: Severity::High,
         explanation: "property test".into(),
+        alternatives: Vec::new(),
+        example_incorrect: None,
+        example_correct: None,
     }
 }
 

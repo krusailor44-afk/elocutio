@@ -14,6 +14,7 @@
 pub mod chunk;
 pub mod diff;
 pub mod golden;
+pub mod local_rules;
 pub mod merge;
 pub mod parse;
 pub mod prompt;
@@ -25,6 +26,10 @@ pub use diff::{DiffSegment, diff_words};
 pub use golden::{
     GoldenItem, GoldenMetrics, GoldenReport, GoldenSet, Prediction, evaluate, evaluate_resolver,
     load_from_json,
+};
+pub use local_rules::{
+    LocalSupplementalEdit, TextMetrics, compute_text_metrics, grammar_example_for_rule,
+    is_in_quoted_range, quoted_char_ranges, supplemental_local_edits,
 };
 pub use merge::{
     DEFAULT_SUGGESTION_LIMIT, DropReason, DroppedSuggestion, MergeReport, MergeResult,

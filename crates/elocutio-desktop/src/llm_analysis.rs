@@ -111,51 +111,116 @@ pub async fn analyze_text_with_config(
     };
 
     let custom_opt = (!custom_instruction.trim().is_empty()).then_some(custom_instruction.as_str());
+    let selected_paragraphs: Vec<_> = paragraphs.into_iter().take(4).collect();
+    let max_concurrent = 3usize.min(selected_paragraphs.len().max(1));
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for paragraph in selected_paragraphs {
+        let permit = semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|error| format!("Could not schedule paragraph analysis: {error}"))?;
+        let provider = provider.clone();
+        let model = model.clone();
+        let dialect_code = dialect_code.to_string();
+        let custom_owned = custom_opt.map(ToOwned::to_owned);
+        let focused_text = focused.text.clone();
+
+        join_set.spawn(async move {
+            let _permit = permit;
+            let completion = openrouter::analyze_with_context(
+                &provider,
+                &paragraph.id,
+                &paragraph.text,
+                Some(model),
+                &dialect_code,
+                custom_owned.as_deref(),
+            )
+            .await?;
+            let parsed = parse_response(&completion.content, std::slice::from_ref(&paragraph))?;
+            let paragraph_char_start = focused_text[..paragraph.byte_start].chars().count();
+            let mut local_suggestions = Vec::with_capacity(parsed.suggestions.len());
+            for suggestion in parsed.suggestions {
+                let char_start = paragraph_char_start
+                    + utf16_to_char(&paragraph.text, suggestion.span.utf16_start);
+                let char_end =
+                    paragraph_char_start + utf16_to_char(&paragraph.text, suggestion.span.utf16_end);
+                local_suggestions.push((char_start, char_end, suggestion));
+            }
+            Ok::<_, String>((paragraph.id, completion, parsed.rejected, local_suggestions))
+        });
+    }
+
     let mut suggestions = Vec::new();
-    for paragraph in paragraphs.iter().take(4) {
-        let completion = openrouter::analyze_with_context(
-            &provider,
-            &paragraph.id,
-            &paragraph.text,
-            Some(model.clone()),
-            dialect_code,
-            custom_opt,
-        )
-        .await?;
-        let parsed = parse_response(&completion.content, &paragraphs)?;
-        eprintln!(
-            "Analyze {}: model={} content_chars={} suggestions={} rejected={}",
-            paragraph.id,
-            completion.model,
-            completion.content.chars().count(),
-            parsed.suggestions.len(),
-            parsed.rejected.len()
-        );
-        for rejected in &parsed.rejected {
-            eprintln!("Rejected {}: {}", rejected.paragraph_id, rejected.reason);
-        }
+    let mut last_error: Option<String> = None;
+    let mut succeeded_any = false;
+    let doc_hash = text_hash(&focused.text);
 
-        let paragraph_char_start = focused.text[..paragraph.byte_start].chars().count();
-        for suggestion in parsed.suggestions {
-            let char_start =
-                paragraph_char_start + utf16_to_char(&paragraph.text, suggestion.span.utf16_start);
-            let char_end =
-                paragraph_char_start + utf16_to_char(&paragraph.text, suggestion.span.utf16_end);
-            suggestions.push((char_start, char_end, suggestion));
+    while let Some(joined) = join_set.join_next().await {
+        if !coalescer.is_current(&key, generation) {
+            join_set.abort_all();
+            return Ok(0);
         }
+        match joined {
+            Ok(Ok((paragraph_id, completion, rejected, para_suggestions))) => {
+                succeeded_any = true;
+                eprintln!(
+                    "Analyze {}: model={} content_chars={} suggestions={} rejected={}",
+                    paragraph_id,
+                    completion.model,
+                    completion.content.chars().count(),
+                    para_suggestions.len(),
+                    rejected.len()
+                );
+                for rej in &rejected {
+                    eprintln!("Rejected {}: {}", rej.paragraph_id, rej.reason);
+                }
+                if let Err(error) = usage::record_parts(
+                    &completion.model,
+                    completion.input_tokens,
+                    completion.output_tokens,
+                    completion.cost_usd,
+                ) {
+                    eprintln!("Could not record usage: {error}");
+                }
+                suggestions.extend(para_suggestions);
 
-        if let Err(error) = usage::record_parts(
-            &completion.model,
-            completion.input_tokens,
-            completion.output_tokens,
-            completion.cost_usd,
-        ) {
-            eprintln!("Could not record usage: {error}");
+                // Publish progressive partial results as each paragraph completes.
+                let ranked = rank_suggestions(&focused.text, suggestions.clone());
+                let created_at = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|error| error.to_string())?
+                    .as_secs();
+                let cache = CachedAnalysis {
+                    pid: focused.pid,
+                    bundle_id: focused.bundle_id.clone(),
+                    text_hash: doc_hash,
+                    model: model.clone(),
+                    created_at,
+                    suggestions: ranked,
+                };
+                if llm_cache::write(&cache).is_ok() {
+                    crate::elo_overlay::request_refresh();
+                }
+            }
+            Ok(Err(error)) => {
+                eprintln!("Paragraph analysis failed: {error}");
+                last_error = Some(error);
+            }
+            Err(error) => {
+                eprintln!("Paragraph analysis task failed: {error}");
+                last_error = Some(error.to_string());
+            }
         }
     }
 
     if !coalescer.is_current(&key, generation) {
         return Ok(0);
+    }
+    if !succeeded_any && let Some(error) = last_error {
+        return Err(error);
     }
 
     let suggestions = rank_suggestions(&focused.text, suggestions);
@@ -163,7 +228,7 @@ pub async fn analyze_text_with_config(
     let cache = CachedAnalysis {
         pid: focused.pid,
         bundle_id: focused.bundle_id,
-        text_hash: text_hash(&focused.text),
+        text_hash: doc_hash,
         model: model.clone(),
         created_at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -287,6 +352,9 @@ fn cache_suggestion(
         severity: suggestion.severity,
         explanation: suggestion.explanation,
         resolution: suggestion.resolution,
+        alternatives: suggestion.alternatives,
+        example_incorrect: suggestion.example_incorrect,
+        example_correct: suggestion.example_correct,
     }
 }
 

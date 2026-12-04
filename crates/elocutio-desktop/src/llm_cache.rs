@@ -22,6 +22,12 @@ pub struct CachedSuggestion {
     pub severity: Severity,
     pub explanation: String,
     pub resolution: Resolution,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub example_incorrect: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub example_correct: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
