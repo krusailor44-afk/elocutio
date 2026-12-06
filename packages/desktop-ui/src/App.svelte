@@ -2,6 +2,7 @@
   import { onMount, untrack } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
+  import { openUrl } from "@tauri-apps/plugin-opener";
   import { platform } from "@tauri-apps/plugin-os";
 
   const currentPlatform = (() => {
@@ -326,7 +327,7 @@ Wait—what is Elocutio? Elocutio is a private writing companion that refines cl
 
 In the middle column, you can see all alerts grouped in one feed. Click any underlined word on the canvas, or hover the floating "elo" badge in the bottom-right corner of the page, to step through corrections or open "Rewrite with elo".
 
- Because Elocutio runs a fast local engine right on your Mac, spelling, grammar, punctuation, and conciseness checks happen instantaneously without sending your private drafts to the cloud.`;
+ Because Elocutio runs a fast local engine right on your computer, spelling, grammar, punctuation, and conciseness checks happen instantaneously without sending your private drafts to the cloud.`;
 
   const SAMPLE_BUDGET = `Budget-friendly transformations
 
@@ -381,8 +382,23 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
   let axStatus = $state<string>("Granted");
   let serviceRunning = $state<boolean>(true);
   let autoEnableNewApps = $state<boolean>(true);
+  let autostartEnabled = $state<boolean>(false);
+  let currentVersion = $state<string>("0.1.0");
+  let checkingForUpdates = $state<boolean>(false);
+  let updateCheckResult = $state<UpdateCheckResult | null>(null);
+  let updateCheckError = $state<string | null>(null);
   let integrations = $state<IntegrationItem[]>([]);
   let appSearchQuery = $state<string>("");
+
+  interface UpdateCheckResult {
+    current_version: string;
+    latest_version: string | null;
+    update_available: boolean;
+    release_url: string;
+    release_name: string | null;
+    published_at: string | null;
+    no_releases_published: boolean;
+  }
 
   let dialectName = $state<string>("US");
   let dictionaryWords = $state<string[]>([]);
@@ -466,7 +482,7 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
 
   let voiceSampleText = $state<string>("");
   let voiceTraits = $state<VoiceTraitView[]>([]);
-  let learnFromEdits = $state<boolean>(false);
+  let learnFromEdits = $state<boolean>(true);
   let voiceStatusMsg = $state<string | null>(null);
 
   let localOnlyMode = $state<boolean>(false);
@@ -899,6 +915,11 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
     "windowmanager",
     "coreservices",
     "dock",
+    "searchhost",
+    "shellexperiencehost",
+    "startmenuexperiencehost",
+    "windowsterminal",
+    "explorer",
   ];
 
   function isSystemBackgroundHelper(item: IntegrationItem): boolean {
@@ -1081,9 +1102,11 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
     });
 
     const unlistenHoverLeavePromise = listen("elo-overlay-hover-leave", () => {
+      overlayHoveredAlertId = null;
       if (isWindows && (overlayPopoverMode === "mini" || overlayPopoverMode === "sentence")) {
         overlayPopoverMode = "closed";
-        overlayHoveredAlertId = null;
+        overlayActiveSentenceFixId = null;
+        overlayMoreMenuOpen = false;
         syncOverlayRegions();
       }
     });
@@ -1412,9 +1435,23 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
     }
   }
 
+  let lastAppliedSentenceKey = "";
+  let lastAppliedSentenceAt = 0;
+  let overlayApplyInFlight = false;
+
   async function applySentenceFix(fixId: string) {
+    const now = Date.now();
+    if (
+      overlayApplyInFlight ||
+      (fixId === lastAppliedSentenceKey && now - lastAppliedSentenceAt < 500)
+    ) {
+      return;
+    }
     const fix = (overlaySnap.sentence_fixes ?? []).find((f) => f.id === fixId);
     if (!fix) return;
+    lastAppliedSentenceKey = fixId;
+    lastAppliedSentenceAt = now;
+    overlayApplyInFlight = true;
     overlaySnap.alerts = overlaySnap.alerts.filter((a) => !fix.alert_ids.includes(a.id));
     overlaySnap.sentence_fixes = (overlaySnap.sentence_fixes ?? []).filter((f) => f.id !== fixId);
     overlaySnapKey = "";
@@ -1426,6 +1463,8 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
       await refreshOverlaySnapshot();
     } catch {
       // Ignore: the next snapshot shows the alerts again if the edit did not land
+    } finally {
+      overlayApplyInFlight = false;
     }
   }
 
@@ -1447,11 +1486,12 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
   async function applyOverlaySuggestion(alertId: string, suggestionIndex = 0) {
     const now = Date.now();
     const key = `${alertId}:${suggestionIndex}`;
-    if (key === lastAppliedAlertKey && now - lastAppliedAlertAt < 500) {
+    if (overlayApplyInFlight || (key === lastAppliedAlertKey && now - lastAppliedAlertAt < 500)) {
       return;
     }
     lastAppliedAlertKey = key;
     lastAppliedAlertAt = now;
+    overlayApplyInFlight = true;
 
     overlayMoreMenuOpen = false;
     overlaySnap.alerts = overlaySnap.alerts.filter((a) => a.id !== alertId);
@@ -1470,6 +1510,8 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
       await refreshOverlaySnapshot();
     } catch {
       // Ignore
+    } finally {
+      overlayApplyInFlight = false;
     }
   }
 
@@ -1542,6 +1584,15 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
     let disposed = false;
     let launchPoll: ReturnType<typeof setInterval> | null = null;
 
+    const mql = window.matchMedia("(prefers-color-scheme: dark)");
+    const onThemeMediaChange = () => {
+      if (themeMode === "system") {
+        applyResolvedTheme("system");
+      }
+    };
+    mql.addEventListener("change", onThemeMediaChange);
+    applyResolvedTheme(themeMode);
+
     void (async () => {
       await Promise.all([runEditorCheck(), loadAllSettings()]);
       if (disposed) return;
@@ -1552,6 +1603,7 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
 
     return () => {
       disposed = true;
+      mql.removeEventListener("change", onThemeMediaChange);
       if (launchPoll) clearInterval(launchPoll);
       if (lintDebounceTimer) clearTimeout(lintDebounceTimer);
       if (studioAiDebounceTimer) clearTimeout(studioAiDebounceTimer);
@@ -2153,8 +2205,15 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
       load<string>("get_accessibility_permission_status", undefined, (v) => (axStatus = v)),
       load<boolean>("get_highlighter_service_status", undefined, (v) => (serviceRunning = v)),
       load<boolean>("get_auto_enable_new_apps", undefined, (v) => (autoEnableNewApps = v)),
+      load<boolean>("get_autostart_enabled", undefined, (v) => (autostartEnabled = v)),
+      load<string>("get_current_version", undefined, (v) => (currentVersion = v)),
       load<IntegrationItem[]>("get_integrations", undefined, (v) => (integrations = v)),
       load<string>("get_dialect_name", undefined, (v) => (dialectName = v)),
+      load<string>("get_theme_mode", undefined, (v) => {
+        const next: ThemeMode = v === "light" || v === "dark" ? v : "system";
+        themeMode = next;
+        applyResolvedTheme(next);
+      }),
       load<string[]>("get_dictionary", undefined, (v) => (dictionaryWords = v)),
       load<LintRuleView[]>("get_lint_rules", undefined, (v) => (lintRules = v)),
       load<VoiceTraitView[]>("get_voice_traits", undefined, (v) => (voiceTraits = v)),
@@ -2344,6 +2403,165 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
       autoEnableNewApps = next;
     } catch {
       // Ignore
+    }
+  }
+
+  async function toggleAutostart() {
+    try {
+      const next = !autostartEnabled;
+      autostartEnabled = await invoke<boolean>("set_autostart_enabled", { enabled: next });
+    } catch {
+      // Ignore
+    }
+  }
+
+  async function checkForUpdates() {
+    if (checkingForUpdates) return;
+    checkingForUpdates = true;
+    updateCheckError = null;
+    try {
+      const result = await invoke<UpdateCheckResult>("check_for_updates");
+      updateCheckResult = result;
+      if (result.current_version) {
+        currentVersion = result.current_version;
+      }
+    } catch (error) {
+      updateCheckResult = null;
+      updateCheckError = String(error);
+    } finally {
+      checkingForUpdates = false;
+    }
+  }
+
+  type FeedbackKind = "bug" | "feature" | "suggestion" | "general";
+
+  interface FeedbackIssuePayload {
+    url: string;
+    title: string;
+    markdown_body: string;
+  }
+
+  let feedbackModalOpen = $state(false);
+  let feedbackKind = $state<FeedbackKind>("bug");
+  let feedbackTitle = $state("");
+  let feedbackDescription = $state("");
+  let feedbackSteps = $state("");
+  let feedbackIncludeDiagnostics = $state(true);
+  let feedbackDiagnosticsPreview = $state("");
+  let feedbackSubmitting = $state(false);
+  let feedbackStatusMsg = $state<string | null>(null);
+  let feedbackStatusIsError = $state(false);
+
+  async function openFeedbackModal() {
+    feedbackModalOpen = true;
+    feedbackStatusMsg = null;
+    feedbackStatusIsError = false;
+    try {
+      feedbackDiagnosticsPreview = await invoke<string>("collect_feedback_diagnostics");
+    } catch {
+      feedbackDiagnosticsPreview = "";
+    }
+  }
+
+  function closeFeedbackModal(reset = false) {
+    feedbackModalOpen = false;
+    feedbackStatusMsg = null;
+    feedbackStatusIsError = false;
+    if (reset) {
+      feedbackKind = "bug";
+      feedbackTitle = "";
+      feedbackDescription = "";
+      feedbackSteps = "";
+      feedbackIncludeDiagnostics = true;
+    }
+  }
+
+  async function submitFeedbackOnGitHub() {
+    if (feedbackSubmitting) return;
+    feedbackSubmitting = true;
+    feedbackStatusMsg = null;
+    feedbackStatusIsError = false;
+    try {
+      const payload = await invoke<FeedbackIssuePayload>("build_feedback_issue_url", {
+        kind: feedbackKind,
+        title: feedbackTitle,
+        description: feedbackDescription,
+        steps: feedbackKind === "bug" || feedbackKind === "suggestion" ? feedbackSteps : "",
+        includeDiagnostics: feedbackIncludeDiagnostics,
+      });
+      await openUrl(payload.url);
+      closeFeedbackModal(true);
+    } catch (error) {
+      feedbackStatusMsg = `Could not open GitHub feedback page: ${String(error)}`;
+      feedbackStatusIsError = true;
+    } finally {
+      feedbackSubmitting = false;
+    }
+  }
+
+  async function copyFeedbackMarkdown() {
+    feedbackStatusMsg = null;
+    feedbackStatusIsError = false;
+    try {
+      const payload = await invoke<FeedbackIssuePayload>("build_feedback_issue_url", {
+        kind: feedbackKind,
+        title: feedbackTitle,
+        description: feedbackDescription,
+        steps: feedbackKind === "bug" || feedbackKind === "suggestion" ? feedbackSteps : "",
+        includeDiagnostics: feedbackIncludeDiagnostics,
+      });
+      await navigator.clipboard.writeText(`# ${payload.title}\n\n${payload.markdown_body}`);
+      feedbackStatusMsg = "Copied Markdown to clipboard.";
+    } catch (error) {
+      feedbackStatusMsg = `Could not copy Markdown: ${String(error)}`;
+      feedbackStatusIsError = true;
+    }
+  }
+
+  type ThemeMode = "system" | "light" | "dark";
+
+  let themeMode = $state<ThemeMode>("system");
+  let settingsMenuOpen = $state(false);
+
+  function applyResolvedTheme(mode: ThemeMode) {
+    const resolved =
+      mode === "system"
+        ? window.matchMedia("(prefers-color-scheme: dark)").matches
+          ? "dark"
+          : "light"
+        : mode;
+    document.documentElement.dataset.theme = resolved;
+  }
+
+  async function selectThemeMode(mode: ThemeMode) {
+    themeMode = mode;
+    applyResolvedTheme(mode);
+    try {
+      const saved = await invoke<string>("set_theme_mode", { themeMode: mode });
+      const normalized: ThemeMode = saved === "light" || saved === "dark" ? saved : "system";
+      themeMode = normalized;
+      applyResolvedTheme(normalized);
+    } catch {
+      // Keep optimistic theme applied
+    }
+  }
+
+  function jumpFromSettingsMenu(tab: StudioTab, elementId?: string) {
+    settingsMenuOpen = false;
+    activeTab = tab;
+    loadAllSettings();
+    if (elementId) {
+      setTimeout(() => {
+        document.getElementById(elementId)?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 60);
+    }
+  }
+
+  async function openReleasePage(url: string) {
+    try {
+      await openUrl(url);
+    } catch (error) {
+      updateCheckError = `Could not open release page: ${String(error)}`;
     }
   }
 
@@ -2633,6 +2851,21 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
     />
   </svg>
 {/snippet}
+
+<svelte:window
+  onpointerdown={(e) => {
+    if (!settingsMenuOpen) return;
+    const target = e.target as HTMLElement | null;
+    if (!target?.closest(".settings-menu-wrap")) {
+      settingsMenuOpen = false;
+    }
+  }}
+  onkeydown={(e) => {
+    if (e.key === "Escape" && settingsMenuOpen) {
+      settingsMenuOpen = false;
+    }
+  }}
+/>
 
 {#if isOverlayWindow}
   <!-- =======================================================================
@@ -3640,6 +3873,31 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
       <div class="atelier-rail-bottom">
         <button
           type="button"
+          class="atelier-rail-btn"
+          title="Give Feedback"
+          onclick={openFeedbackModal}
+        >
+          <svg
+            class="rail-svg"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path
+              d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5Z"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <span class="rail-label">Feedback</span>
+        </button>
+
+        <button
+          type="button"
           class="atelier-rail-btn rail-companion-toggle"
           title={serviceRunning
             ? 'System "elo" widget is active (click to pause)'
@@ -3666,6 +3924,57 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
           </span>
           <span class="rail-label">{serviceRunning ? "Overlay On" : "Paused"}</span>
         </button>
+
+        <div class="settings-menu-wrap">
+          <button
+            type="button"
+            class="settings-menu-btn"
+            title="Settings menu"
+            aria-label="Settings menu"
+            aria-expanded={settingsMenuOpen}
+            onclick={() => (settingsMenuOpen = !settingsMenuOpen)}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.8" />
+              <path
+                d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.79 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.72 0-1.25.4-1.51 1Z"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+
+          {#if settingsMenuOpen}
+            <div class="settings-popover-card" role="menu" aria-label="Settings menu">
+              <button
+                type="button"
+                class="settings-popover-item"
+                role="menuitem"
+                onclick={() => jumpFromSettingsMenu("apps")}
+              >
+                <span>Settings</span>
+              </button>
+              <button
+                type="button"
+                class="settings-popover-item"
+                role="menuitem"
+                onclick={() => jumpFromSettingsMenu("rules", "appearance-settings-section")}
+              >
+                <span>Appearance</span>
+              </button>
+              <button
+                type="button"
+                class="settings-popover-item"
+                role="menuitem"
+                onclick={() => jumpFromSettingsMenu("apps")}
+              >
+                <span>Shortcuts</span>
+              </button>
+            </div>
+          {/if}
+        </div>
       </div>
     </aside>
 
@@ -4774,15 +5083,26 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
                     and the floating “elo” companion mark.
                   </p>
                 </div>
-                <label class="toggle-switch-label">
-                  <span>Auto-enable new apps</span>
-                  <input
-                    type="checkbox"
-                    {...{ switch: "" } as Record<string, string>}
-                    checked={autoEnableNewApps}
-                    onchange={toggleAutoEnableApps}
-                  />
-                </label>
+                <div class="apps-header-toggles">
+                  <label class="toggle-switch-label">
+                    <span>Auto-enable new apps</span>
+                    <input
+                      type="checkbox"
+                      {...{ switch: "" } as Record<string, string>}
+                      checked={autoEnableNewApps}
+                      onchange={toggleAutoEnableApps}
+                    />
+                  </label>
+                  <label class="toggle-switch-label">
+                    <span>Launch at startup</span>
+                    <input
+                      type="checkbox"
+                      {...{ switch: "" } as Record<string, string>}
+                      checked={autostartEnabled}
+                      onchange={toggleAutostart}
+                    />
+                  </label>
+                </div>
               </div>
 
               {#if !isWindows && axStatus !== "Granted"}
@@ -4861,6 +5181,74 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
                 {/each}
               </div>
             </section>
+
+            <section class="settings-card apps-folio-card">
+              <div class="card-split-header">
+                <div>
+                  <div class="folio-eyebrow">
+                    <span>SOFTWARE UPDATES</span>
+                    <span class="eyebrow-dot">·</span>
+                    <span>VERSION v{currentVersion}</span>
+                  </div>
+                  <h2 class="settings-folio-title">Check for Updates</h2>
+                  <p>
+                    Check GitHub Releases on <code>pri-te-sh/elocutio</code> for newer versions of Elocutio.
+                  </p>
+                </div>
+              </div>
+
+              <div class="perm-actions">
+                <button
+                  type="button"
+                  class="elo-btn-secondary"
+                  disabled={checkingForUpdates}
+                  onclick={checkForUpdates}
+                >
+                  {checkingForUpdates ? "Checking for Updates…" : "Check for Updates"}
+                </button>
+                {#if updateCheckResult?.update_available}
+                  <button
+                    type="button"
+                    class="elo-btn-accept"
+                    onclick={() =>
+                      updateCheckResult && openReleasePage(updateCheckResult.release_url)}
+                  >
+                    Open Release Page ↗
+                  </button>
+                {:else if updateCheckResult}
+                  <button
+                    type="button"
+                    class="ax-strip-link"
+                    onclick={() =>
+                      updateCheckResult && openReleasePage(updateCheckResult.release_url)}
+                  >
+                    View GitHub Releases ↗
+                  </button>
+                {/if}
+              </div>
+
+              {#if updateCheckError}
+                <p class="status-feedback is-error">{updateCheckError}</p>
+              {:else if updateCheckResult}
+                {#if updateCheckResult.update_available}
+                  <p class="status-feedback">
+                    Update available: v{updateCheckResult.latest_version}
+                    {#if updateCheckResult.release_name}
+                      — {updateCheckResult.release_name}
+                    {/if}
+                  </p>
+                {:else if updateCheckResult.no_releases_published}
+                  <p class="status-feedback">
+                    No GitHub releases are published yet (running v{updateCheckResult.current_version}).
+                  </p>
+                {:else}
+                  <p class="status-feedback">
+                    You’re already on the latest version (v{updateCheckResult.latest_version ??
+                      updateCheckResult.current_version}).
+                  </p>
+                {/if}
+              {/if}
+            </section>
           </div>
         </main>
       {:else if activeTab === "rules"}
@@ -4882,6 +5270,25 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
                     >
                       <span class="dialect-code">{d.code}</span>
                       <span class="dialect-name">{d.label}</span>
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              <!-- Appearance -->
+              <div id="appearance-settings-section" class="lexicon-subblock">
+                <div class="lexicon-subhead">
+                  <h4>Appearance</h4>
+                </div>
+                <div class="dialect-segmented-bar" role="group" aria-label="Theme">
+                  {#each [{ id: "light", label: "Light" }, { id: "dark", label: "Dark" }, { id: "system", label: "System" }] as t}
+                    <button
+                      type="button"
+                      class="dialect-seg-btn"
+                      class:active={themeMode === t.id}
+                      onclick={() => selectThemeMode(t.id as ThemeMode)}
+                    >
+                      <span class="dialect-name">{t.label}</span>
                     </button>
                   {/each}
                 </div>
@@ -5370,6 +5777,143 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
         </main>
       {/if}
     </div>
+
+    {#if feedbackModalOpen}
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class="feedback-modal-backdrop"
+        onclick={(e) => {
+          if (e.target === e.currentTarget) closeFeedbackModal(false);
+        }}
+      >
+        <div
+          class="feedback-modal-card"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="feedback-modal-title"
+        >
+          <header class="feedback-modal-header">
+            <div>
+              <h2 id="feedback-modal-title">Give Feedback</h2>
+              <p class="feedback-modal-subtitle">
+                Opens a pre-filled GitHub issue on <code>pri-te-sh/elocutio</code>.
+              </p>
+            </div>
+            <button
+              type="button"
+              class="feedback-close-btn"
+              aria-label="Close feedback modal"
+              onclick={() => closeFeedbackModal(false)}
+            >
+              ×
+            </button>
+          </header>
+
+          <div class="feedback-modal-body scroller">
+            <fieldset class="feedback-type-group">
+              <legend>Feedback Type</legend>
+              <label class="feedback-radio-pill" class:selected={feedbackKind === "bug"}>
+                <input type="radio" name="feedbackKind" value="bug" bind:group={feedbackKind} />
+                <span>Bug Report</span>
+              </label>
+              <label class="feedback-radio-pill" class:selected={feedbackKind === "feature"}>
+                <input type="radio" name="feedbackKind" value="feature" bind:group={feedbackKind} />
+                <span>Feature Request</span>
+              </label>
+              <label class="feedback-radio-pill" class:selected={feedbackKind === "suggestion"}>
+                <input
+                  type="radio"
+                  name="feedbackKind"
+                  value="suggestion"
+                  bind:group={feedbackKind}
+                />
+                <span>Suggestion Quality / Grammar</span>
+              </label>
+              <label class="feedback-radio-pill" class:selected={feedbackKind === "general"}>
+                <input type="radio" name="feedbackKind" value="general" bind:group={feedbackKind} />
+                <span>General Feedback</span>
+              </label>
+            </fieldset>
+
+            <label class="form-field">
+              <span>Summary / Title</span>
+              <input
+                type="text"
+                bind:value={feedbackTitle}
+                placeholder="Short summary (optional, auto-prefixed by type)"
+              />
+            </label>
+
+            <label class="form-field">
+              <span>Description</span>
+              <textarea
+                rows="4"
+                bind:value={feedbackDescription}
+                placeholder="- Expected vs. actual behavior&#10;- Which app you were typing in (e.g., Outlook, Word, Chrome)"
+              ></textarea>
+            </label>
+
+            {#if feedbackKind === "bug" || feedbackKind === "suggestion"}
+              <label class="form-field">
+                <span>Steps to Reproduce</span>
+                <textarea
+                  rows="3"
+                  bind:value={feedbackSteps}
+                  placeholder="1. Open app...&#10;2. Type or click..."></textarea>
+              </label>
+            {/if}
+
+            <div class="feedback-diag-box">
+              <label class="feedback-checkbox-row">
+                <input type="checkbox" bind:checked={feedbackIncludeDiagnostics} />
+                <span>Attach redacted app diagnostics &amp; logs</span>
+              </label>
+              <p class="feedback-diag-note">
+                Includes version, OS, high-level settings, and scrubbed metadata logs (never API
+                keys, custom dictionary words, or your text). Tip: you can paste screenshots
+                directly on the GitHub issue page that opens.
+              </p>
+              {#if feedbackIncludeDiagnostics && feedbackDiagnosticsPreview}
+                <details class="feedback-diag-preview">
+                  <summary>Preview redacted diagnostics</summary>
+                  <pre>{feedbackDiagnosticsPreview}</pre>
+                </details>
+              {/if}
+            </div>
+
+            {#if feedbackStatusMsg}
+              <p class="status-feedback" class:is-error={feedbackStatusIsError}>
+                {feedbackStatusMsg}
+              </p>
+            {/if}
+          </div>
+
+          <footer class="feedback-modal-footer">
+            <button
+              type="button"
+              class="elo-btn-secondary"
+              onclick={() => closeFeedbackModal(false)}
+            >
+              Cancel
+            </button>
+            <div class="feedback-footer-actions">
+              <button type="button" class="elo-btn-secondary" onclick={copyFeedbackMarkdown}>
+                Copy Markdown
+              </button>
+              <button
+                type="button"
+                class="elo-btn-accept"
+                disabled={feedbackSubmitting}
+                onclick={submitFeedbackOnGitHub}
+              >
+                {feedbackSubmitting ? "Opening..." : "Submit on GitHub"}
+              </button>
+            </div>
+          </footer>
+        </div>
+      </div>
+    {/if}
   </div>
 {/if}
 
@@ -6789,7 +7333,8 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding-top: 8px;
+    gap: 10px;
+    padding-top: 10px;
     border-top: 1px solid rgba(255, 255, 255, 0.14);
     width: 100%;
   }
@@ -7660,6 +8205,13 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
     align-items: flex-start;
     justify-content: space-between;
     gap: 16px;
+  }
+
+  .apps-header-toggles {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 10px;
   }
 
   .ax-inline-strip {
@@ -8782,5 +9334,272 @@ For a fast, inexpensive kitchen transformation, consider painting the cabinets. 
     color: #1e3a8a;
     padding: 1px 4px;
     border-radius: 4px;
+  }
+
+  .feedback-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 900;
+    background: rgba(24, 24, 27, 0.42);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+
+  .feedback-modal-card {
+    width: min(560px, 100%);
+    max-height: min(88vh, 720px);
+    background: #fcfaf6;
+    color: #1f1e1b;
+    border: 1px solid rgba(31, 30, 27, 0.14);
+    border-radius: 14px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.22);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .feedback-modal-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 16px 20px 12px;
+    border-bottom: 1px solid rgba(31, 30, 27, 0.1);
+  }
+
+  .feedback-modal-header h2 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    color: #191f70;
+  }
+
+  .feedback-modal-subtitle {
+    margin: 3px 0 0;
+    font-size: 12px;
+    color: #5c5850;
+  }
+
+  .feedback-close-btn {
+    border: none;
+    background: transparent;
+    color: #5c5850;
+    font-size: 20px;
+    line-height: 1;
+    cursor: pointer;
+    padding: 2px 6px;
+    border-radius: 6px;
+  }
+
+  .feedback-close-btn:hover {
+    background: rgba(31, 30, 27, 0.08);
+    color: #1f1e1b;
+  }
+
+  .feedback-modal-body {
+    padding: 14px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    overflow-y: auto;
+  }
+
+  .feedback-type-group {
+    border: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .feedback-type-group legend {
+    font-size: 12px;
+    font-weight: 600;
+    color: #3f3d38;
+    margin-bottom: 6px;
+  }
+
+  .feedback-radio-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(31, 30, 27, 0.14);
+    background: #ffffff;
+    font-size: 12px;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .feedback-radio-pill.selected {
+    border-color: #191f70;
+    background: rgba(25, 31, 112, 0.08);
+    color: #191f70;
+    font-weight: 600;
+  }
+
+  .feedback-radio-pill input {
+    margin: 0;
+    accent-color: #191f70;
+  }
+
+  .feedback-modal-body .form-field textarea {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(31, 30, 27, 0.16);
+    background: #ffffff;
+    color: #1f1e1b;
+    font-family: inherit;
+    font-size: 13px;
+    resize: vertical;
+  }
+
+  .feedback-diag-box {
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: rgba(31, 30, 27, 0.04);
+    border: 1px solid rgba(31, 30, 27, 0.1);
+  }
+
+  .feedback-checkbox-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .feedback-checkbox-row input {
+    accent-color: #191f70;
+  }
+
+  .feedback-diag-note {
+    margin: 6px 0 0;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: #5c5850;
+  }
+
+  .feedback-diag-preview {
+    margin-top: 8px;
+    font-size: 11.5px;
+  }
+
+  .feedback-diag-preview summary {
+    cursor: pointer;
+    color: #191f70;
+    font-weight: 500;
+  }
+
+  .feedback-diag-preview pre {
+    margin: 6px 0 0;
+    padding: 8px;
+    border-radius: 6px;
+    background: #ffffff;
+    border: 1px solid rgba(31, 30, 27, 0.12);
+    max-height: 120px;
+    overflow: auto;
+    font-size: 11px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .feedback-modal-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 20px 16px;
+    border-top: 1px solid rgba(31, 30, 27, 0.1);
+    background: #f7f3eb;
+  }
+
+  .feedback-footer-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .atelier-rail-bottom .atelier-rail-btn {
+    width: 56px;
+    border: none;
+    border-radius: 10px;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.84);
+  }
+
+  .atelier-rail-bottom .atelier-rail-btn:hover {
+    background: rgba(255, 255, 255, 0.12);
+    color: #ffffff;
+  }
+
+  .settings-menu-wrap {
+    position: relative;
+    display: flex;
+    justify-content: center;
+    margin-top: 6px;
+  }
+
+  .settings-menu-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 999px;
+    border: 1.5px solid rgba(255, 255, 255, 0.25);
+    background: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition:
+      transform 0.15s ease,
+      box-shadow 0.15s ease,
+      background 0.15s ease,
+      border-color 0.15s ease;
+  }
+
+  .settings-menu-btn:hover {
+    transform: scale(1.06);
+    background: rgba(255, 255, 255, 0.22);
+    border-color: rgba(255, 255, 255, 0.6);
+    box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.14);
+  }
+
+  .settings-popover-card {
+    position: absolute;
+    left: calc(100% + 10px);
+    bottom: 0;
+    width: 184px;
+    background: #ffffff;
+    color: #1f1e1b;
+    border: 1px solid rgba(31, 30, 27, 0.14);
+    border-radius: 12px;
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.16);
+    padding: 6px;
+    z-index: 650;
+  }
+
+  .settings-popover-item {
+    width: 100%;
+    text-align: left;
+    border: none;
+    background: transparent;
+    color: inherit;
+    padding: 7px 10px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+
+  .settings-popover-item:hover {
+    background: rgba(25, 31, 112, 0.08);
   }
 </style>

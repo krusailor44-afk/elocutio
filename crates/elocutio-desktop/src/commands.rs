@@ -31,6 +31,11 @@ pub fn application_message_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool {
         get_debounce_ms,
         set_debounce_ms,
         get_current_version,
+        check_for_updates,
+        collect_feedback_diagnostics,
+        build_feedback_issue_url,
+        get_theme_mode,
+        set_theme_mode,
         get_provider_settings,
         set_provider_kind,
         set_provider_base_url,
@@ -262,6 +267,67 @@ async fn set_debounce_ms(
 #[tauri::command]
 fn get_current_version<R: Runtime>(app: tauri::AppHandle<R>) -> String {
     app.package_info().version.to_string()
+}
+
+#[tauri::command]
+async fn check_for_updates<R: Runtime>(
+    app: tauri::AppHandle<R>,
+    config: State<'_, Arc<Mutex<Config>>>,
+) -> Result<crate::updates::UpdateCheckResult, String> {
+    let local_only = config.lock().await.local_only;
+    let current = app.package_info().version.to_string();
+    crate::updates::check_github_latest_release(&current, local_only).await
+}
+
+#[tauri::command]
+async fn collect_feedback_diagnostics(
+    config: State<'_, Arc<Mutex<Config>>>,
+) -> Result<String, String> {
+    let cfg = config.lock().await;
+    Ok(crate::feedback::collect_redacted_diagnostics(&cfg))
+}
+
+#[tauri::command]
+async fn build_feedback_issue_url(
+    kind: String,
+    title: String,
+    description: String,
+    steps: String,
+    include_diagnostics: bool,
+    config: State<'_, Arc<Mutex<Config>>>,
+) -> Result<crate::feedback::FeedbackIssuePayload, String> {
+    let diag = if include_diagnostics {
+        let cfg = config.lock().await;
+        Some(crate::feedback::collect_redacted_diagnostics(&cfg))
+    } else {
+        None
+    };
+    Ok(crate::feedback::build_github_feedback_payload(
+        &kind,
+        &title,
+        &description,
+        &steps,
+        diag.as_deref(),
+    ))
+}
+
+#[tauri::command]
+async fn get_theme_mode(config: State<'_, Arc<Mutex<Config>>>) -> Result<String, String> {
+    Ok(config.lock().await.theme_mode.clone())
+}
+
+#[tauri::command]
+async fn set_theme_mode(
+    theme_mode: String,
+    config: State<'_, Arc<Mutex<Config>>>,
+) -> Result<String, String> {
+    let normalized = crate::config::normalize_theme_mode(&theme_mode);
+    let mut cfg = config.lock().await;
+    cfg.theme_mode = normalized.clone();
+    cfg.save_to_system()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(normalized)
 }
 
 #[derive(serde::Serialize)]
