@@ -428,13 +428,29 @@ fn run_tauri(context: tauri::Context) {
     );
     let config = Arc::new(Mutex::new(config));
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .manage(config.clone())
         .manage(RwLock::new(broker))
-        .manage(async_runtime)
+        .manage(async_runtime);
+
+    #[cfg(target_os = "windows")]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+        if !should_skip_show_on_second_instance(&argv)
+            && let Err(error) = windows::show_settings_window(app)
+        {
+            tracing::warn!("Could not show settings window from second instance: {error}");
+        }
+    }));
+
+    #[cfg(target_os = "windows")]
+    let autostart_args: Option<Vec<&'static str>> = Some(vec!["--autostart"]);
+    #[cfg(not(target_os = "windows"))]
+    let autostart_args: Option<Vec<&'static str>> = None;
+
+    builder
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
+            autostart_args,
         ))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_os::init())
@@ -464,6 +480,14 @@ fn run_tauri(context: tauri::Context) {
 
             let _ = is_first_launch;
             let _ = onboarding_completed;
+            #[cfg(target_os = "windows")]
+            {
+                let _ = windows::sync_windows_autostart_run_entry(&app.package_info().name, false);
+                if !Args::parse().should_start_hidden() {
+                    windows::show_settings_window(app.handle())?;
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
             windows::show_settings_window(app.handle())?;
 
             Ok(())
@@ -471,6 +495,19 @@ fn run_tauri(context: tauri::Context) {
         .build(context)
         .expect("error while building tauri application")
         .run(|app, event| {
+            if let tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::CloseRequested { api, .. },
+                ..
+            } = &event
+                && windows::should_hide_window_on_close(cfg!(target_os = "windows"), label)
+            {
+                api.prevent_close();
+                if let Some(window) = app.get_webview_window(label) {
+                    let _ = window.hide();
+                }
+            }
+
             if let tauri::RunEvent::WindowEvent {
                 label,
                 event: tauri::WindowEvent::Destroyed,
@@ -495,6 +532,11 @@ fn run_tauri(context: tauri::Context) {
                 api.prevent_exit();
             }
         });
+}
+
+#[cfg(target_os = "windows")]
+fn should_skip_show_on_second_instance(argv: &[String]) -> bool {
+    argv.iter().any(|arg| arg == "--autostart")
 }
 
 #[cfg(test)]
@@ -532,5 +574,18 @@ mod shortcut_tests {
             platform_card_shortcut_modifiers(true),
             Modifiers::CONTROL | Modifiers::ALT
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn second_instance_shows_window_unless_autostart_arg_passed() {
+        assert!(!super::should_skip_show_on_second_instance(&[]));
+        assert!(!super::should_skip_show_on_second_instance(&[
+            "elocutio.exe".to_string()
+        ]));
+        assert!(super::should_skip_show_on_second_instance(&[
+            "elocutio.exe".to_string(),
+            "--autostart".to_string()
+        ]));
     }
 }
