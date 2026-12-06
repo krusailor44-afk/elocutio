@@ -138,6 +138,8 @@ pub struct Config {
     pub blocklist: Vec<String>,
     /// UI theme preference: `"system"`, `"light"`, or `"dark"`.
     pub theme_mode: String,
+    /// Whether local context-aware suggestion reranking is enabled.
+    pub context_rerank_enabled: bool,
 }
 
 /// Normalizes a theme preference to `"light"`, `"dark"`, or `"system"`.
@@ -177,6 +179,7 @@ impl Config {
             local_only: false,
             blocklist: Vec::new(),
             theme_mode: "system".to_string(),
+            context_rerank_enabled: true,
         }
     }
 
@@ -561,6 +564,7 @@ impl Config {
             "local_only": self.local_only,
             "blocklist": self.blocklist,
             "theme_mode": self.theme_mode,
+            "context_rerank_enabled": self.context_rerank_enabled,
         }))
     }
 
@@ -619,6 +623,8 @@ impl Config {
                     .flatten()
                     .unwrap_or_else(|| "system".to_string()),
             ),
+            context_rerank_enabled: deserialize_optional_field(object, "context_rerank_enabled")?
+                .unwrap_or(true),
         })
     }
 }

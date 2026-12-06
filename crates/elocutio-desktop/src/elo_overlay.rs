@@ -3173,12 +3173,13 @@ fn run_overlay_loop(
                 let linter = cfg.create_linter();
                 cached_linter_state = Some((dialect, dictionary_key, rule_epoch, linter, dict));
             }
-            cfg.ignored_lints.clone()
+            (cfg.ignored_lints.clone(), cfg.context_rerank_enabled)
         };
 
         let Some((_, _, _, ref mut linter, ref dictionary)) = cached_linter_state else {
             continue;
         };
+        let (ignored_lints, context_rerank_enabled) = ignored_lints;
         let mut lint_callback = |text: &str| {
             let doc = Document::new_markdown_default(text, dictionary);
             let mut organized = linter.organized_lints(&doc);
@@ -3189,6 +3190,14 @@ fn run_overlay_loop(
                     !elocutio_analysis::is_in_quoted_range(lint.span.start, lint.span.end, &quoted)
                         && !(rule_name == "PronounVerbAgreement" && lint.suggestions.is_empty())
                 });
+            }
+            if context_rerank_enabled {
+                crate::context_ranker::rerank_organized_lints(
+                    text,
+                    &mut organized,
+                    linter,
+                    dictionary,
+                );
             }
             organized
         };
