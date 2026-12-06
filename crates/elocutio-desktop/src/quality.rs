@@ -371,8 +371,11 @@ pub fn run_local_eval() -> LocalEvalReport {
         let quoted = elocutio_analysis::quoted_char_ranges(case.text);
 
         let mut observed: Vec<(String, String, Vec<String>)> = Vec::new();
+        let disabled_supplemental_rules = cfg.disabled_supplemental_rules();
         for edit in elocutio_analysis::supplemental_local_edits(case.text) {
-            observed.push((edit.rule_name.to_string(), edit.original, edit.replacements));
+            if !disabled_supplemental_rules.contains(edit.rule_name) {
+                observed.push((edit.rule_name.to_string(), edit.original, edit.replacements));
+            }
         }
         for (rule, lints) in &organized {
             for lint in lints {

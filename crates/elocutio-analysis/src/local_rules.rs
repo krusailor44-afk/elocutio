@@ -503,7 +503,7 @@ pub fn supplemental_local_edits(text: &str) -> Vec<LocalSupplementalEdit> {
         }
     }
 
-    // 3. Confused word: `Your welcome` -> `You're welcome` when used predicatively.
+    // 3. Confused word: Your welcome -> You're welcome in a reply or invitation.
     for idx in 0..tokens.len().saturating_sub(1) {
         let (first, second) = (&tokens[idx], &tokens[idx + 1]);
         if first.lower != "your" || second.lower != "welcome" {
@@ -515,18 +515,40 @@ pub fn supplemental_local_edits(text: &str) -> Vec<LocalSupplementalEdit> {
         if is_in_quoted_range(first.char_start, second.char_end, &quoted) {
             continue;
         }
-        let prev_is_prep_or_adj = idx > 0
-            && matches!(
-                tokens[idx - 1].lower.as_str(),
-                "for" | "appreciate" | "appreciated" | "warm"
-            );
-        let next_is_noun = tokens.get(idx + 2).is_some_and(|t| {
-            matches!(
-                t.lower.as_str(),
-                "message" | "email" | "note" | "letter" | "speech" | "gift" | "packet"
-            )
+        let before = chars[..first.char_start]
+            .iter()
+            .rev()
+            .find(|ch| !ch.is_whitespace());
+        if !matches!(before, None | Some('.' | '!' | '?')) {
+            continue;
+        }
+
+        let after = chars[second.char_end..]
+            .iter()
+            .find(|ch| !ch.is_whitespace());
+        let standalone = matches!(after, None | Some('.' | '!' | '?'));
+        // Require a familiar infinitive after "to". It can also introduce a
+        // recipient, as in "Your welcome to the team meant a lot."
+        let invitation = tokens.get(idx + 2..idx + 4).is_some_and(|tail| {
+            let [to, verb] = tail else { return false };
+            to.lower == "to"
+                && matches!(
+                    verb.lower.as_str(),
+                    "ask"
+                        | "contact"
+                        | "download"
+                        | "inspect"
+                        | "join"
+                        | "read"
+                        | "review"
+                        | "share"
+                        | "try"
+                        | "use"
+                )
+                && char_slice(&chars, second.char_end, to.char_start) == " "
+                && char_slice(&chars, to.char_end, verb.char_start) == " "
         });
-        if prev_is_prep_or_adj || next_is_noun {
+        if !standalone && !invitation {
             continue;
         }
         let orig = first.raw.clone();
@@ -624,12 +646,30 @@ mod tests {
 
     #[test]
     fn catches_your_welcome_but_preserves_noun_phrase() {
-        let bad = supplemental_local_edits("Your welcome to review the draft.");
-        assert_eq!(bad.len(), 1);
-        assert_eq!(bad[0].replacements, vec!["You're"]);
+        for text in [
+            "Thanks for the help. Your welcome!",
+            "Your welcome to review the draft.",
+        ] {
+            let edits = supplemental_local_edits(text);
+            assert_eq!(edits.len(), 1, "{text}");
+            assert_eq!(edits[0].replacements, vec!["You're"], "{text}");
+        }
 
         let good = supplemental_local_edits("Thank you for your welcome message.");
         assert!(good.is_empty());
+    }
+
+    #[test]
+    fn preserves_welcome_as_a_possessive_noun() {
+        for text in [
+            "Your welcome made us feel at home.",
+            "Your welcome\nmade us feel at home.",
+            "Your welcome to the team meant a lot.",
+            "It was your welcome.",
+            "We remember your welcome!",
+        ] {
+            assert!(supplemental_local_edits(text).is_empty(), "{text}");
+        }
     }
 
     #[test]

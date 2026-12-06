@@ -477,8 +477,23 @@ impl Config {
             .with_lint_config(self.lint_config.clone())
     }
 
-    pub fn is_rule_enabled(&self, rule_name: &str) -> bool {
-        self.lint_config.is_rule_enabled(rule_name)
+    pub(crate) fn disabled_supplemental_rules(&self) -> std::collections::HashSet<&'static str> {
+        [
+            "LocalPronounVerbAgreement",
+            "LocalCountNounFewer",
+            "LocalYourYoure",
+            "LocalWordChoiceNominalization",
+            "LocalConciseSubordinator",
+            "LocalConciseTimePhrase",
+            "LocalConciseConditional",
+            "LocalWordChoiceQuantifier",
+            "LocalConciseModal",
+            "LocalConciseInfinitive",
+        ]
+        .into_iter()
+        // Harper's curated config has no entries for Elocutio's rules.
+        .filter(|rule| self.lint_config.has_rule(rule) && !self.lint_config.is_rule_enabled(rule))
+        .collect()
     }
 
     pub fn load_muted_phrases() -> std::collections::BTreeSet<String> {
@@ -678,6 +693,26 @@ fn write_atomically(path: &std::path::Path, contents: &[u8]) -> io::Result<()> {
 mod tests {
     use super::{Config, Integration};
     use harper_core::DictWordMetadata;
+
+    #[test]
+    fn supplemental_rules_default_to_enabled_and_respect_saved_overrides() {
+        let mut config = Config::default();
+        assert!(config.disabled_supplemental_rules().is_empty());
+
+        config
+            .lint_config
+            .set_rule_enabled("LocalWordChoiceNominalization", false);
+        config
+            .lint_config
+            .set_rule_enabled("LocalConciseSubordinator", true);
+        let saved = config.serialize_main().unwrap();
+        let restored: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        config.lint_config = serde_json::from_value(restored["lint_config"].clone()).unwrap();
+        assert_eq!(
+            config.disabled_supplemental_rules(),
+            std::collections::HashSet::from(["LocalWordChoiceNominalization"])
+        );
+    }
 
     #[test]
     fn serialize_main_excludes_dictionary_word_list() {

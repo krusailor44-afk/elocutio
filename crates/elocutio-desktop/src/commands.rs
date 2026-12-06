@@ -2039,24 +2039,9 @@ async fn check_text_local(
             let linter = cfg.create_linter();
             *guard = Some((dialect, dict_fingerprint, rule_epoch, linter, dict));
         }
-        let disabled_local: std::collections::HashSet<&'static str> = [
-            "LocalPronounVerbAgreement",
-            "LocalCountNounFewer",
-            "LocalYourYoure",
-            "LocalWordChoiceNominalization",
-            "LocalConciseSubordinator",
-            "LocalConciseTimePhrase",
-            "LocalConciseConditional",
-            "LocalWordChoiceQuantifier",
-            "LocalConciseModal",
-            "LocalConciseInfinitive",
-        ]
-        .into_iter()
-        .filter(|rule| !cfg.is_rule_enabled(rule))
-        .collect();
         (
             cfg.ignored_lints.clone(),
-            disabled_local,
+            cfg.disabled_supplemental_rules(),
             cfg.context_rerank_enabled,
         )
     };
@@ -2297,13 +2282,14 @@ async fn check_text_local(
             {
                 continue;
             }
+            let original = lint.get_str(source_chars);
+            crate::elo_overlay::deduplicate_lint_suggestions(&original, &mut lint.suggestions);
             if rule_name == "SpellCheck" && lint.suggestions.len() > 3 {
                 lint.suggestions.truncate(3);
             }
             if lint.suggestions.is_empty() && rule_name == "PronounVerbAgreement" {
                 continue;
             }
-            let original = lint.get_str(source_chars);
             if muted_phrases.contains(&original.to_ascii_lowercase()) {
                 continue;
             }

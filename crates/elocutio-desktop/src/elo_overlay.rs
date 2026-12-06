@@ -5,7 +5,7 @@
 //! two supervised threads: one polls macOS Accessibility, the other hit-tests the cursor so the
 //! overlay's click-through state never waits on a slow target app.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{
     Arc, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError,
@@ -2289,6 +2289,14 @@ fn suggestion_replacement(original: &str, suggestion: &Suggestion) -> String {
     }
 }
 
+/// Keeps the first suggestion for each equivalent replacement in card order.
+pub(crate) fn deduplicate_lint_suggestions(original: &str, suggestions: &mut Vec<Suggestion>) {
+    let mut seen = HashSet::new();
+    suggestions.retain(|suggestion| {
+        seen.insert(suggestion_replacement(original, suggestion).replace('’', "'"))
+    });
+}
+
 /// The name the frontend uses for a card command.
 fn card_command_name(command: crate::config::CardCommand) -> &'static str {
     use crate::config::CardCommand;
@@ -3156,7 +3164,7 @@ fn run_overlay_loop(
         }
 
         // Snapshot config for linting (reusing the compiled LintGroup unless dictionary/dialect changed)
-        let ignored_lints = {
+        let (ignored_lints, disabled_supplemental_rules, context_rerank_enabled) = {
             let Ok(cfg) = config.try_lock() else {
                 continue;
             };
@@ -3173,13 +3181,16 @@ fn run_overlay_loop(
                 let linter = cfg.create_linter();
                 cached_linter_state = Some((dialect, dictionary_key, rule_epoch, linter, dict));
             }
-            (cfg.ignored_lints.clone(), cfg.context_rerank_enabled)
+            (
+                cfg.ignored_lints.clone(),
+                cfg.disabled_supplemental_rules(),
+                cfg.context_rerank_enabled,
+            )
         };
 
         let Some((_, _, _, ref mut linter, ref dictionary)) = cached_linter_state else {
             continue;
         };
-        let (ignored_lints, context_rerank_enabled) = ignored_lints;
         let mut lint_callback = |text: &str| {
             let doc = Document::new_markdown_default(text, dictionary);
             let mut organized = linter.organized_lints(&doc);
@@ -3269,7 +3280,8 @@ fn run_overlay_loop(
                     actionable.lint.span.end,
                 );
 
-                let raw_suggestions = actionable.lint.suggestions.clone();
+                let mut raw_suggestions = actionable.lint.suggestions.clone();
+                deduplicate_lint_suggestions(&original, &mut raw_suggestions);
                 let suggestions: Vec<EloSuggestion> = raw_suggestions
                     .iter()
                     .map(|s| match s {
@@ -3387,7 +3399,8 @@ fn run_overlay_loop(
                 .unwrap_or_default();
 
             for edit in elocutio_analysis::supplemental_local_edits(&source_text) {
-                if edit.char_end > source_chars.len()
+                if disabled_supplemental_rules.contains(edit.rule_name)
+                    || edit.char_end > source_chars.len()
                     || edit.char_start >= edit.char_end
                     || alerts.iter().any(|existing| {
                         edit.char_start < existing.char_end && existing.char_start < edit.char_end
@@ -3755,6 +3768,16 @@ mod tests {
             (32.0..=MON_H - widget.height - 8.0).contains(&widget.y),
             "{widget:?}"
         );
+    }
+
+    #[test]
+    fn equivalent_card_replacements_keep_the_first_option() {
+        let plain = Suggestion::ReplaceWith("There's".chars().collect());
+        let curly = Suggestion::ReplaceWith("There’s".chars().collect());
+        let distinct = Suggestion::ReplaceWith("There".chars().collect());
+        let mut suggestions = vec![distinct.clone(), plain.clone(), curly, plain.clone()];
+        deduplicate_lint_suggestions("Their", &mut suggestions);
+        assert_eq!(suggestions, vec![distinct, plain]);
     }
 
     #[test]
